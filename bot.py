@@ -1,7 +1,6 @@
 import os
 import json
 import hmac
-import hashlib
 import time
 import uuid
 import re
@@ -18,19 +17,7 @@ URL_TIENDA = "https://tiendagiftven.tech/api/v1"
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 
-# ===== TCG (Tu Codigo Gamer) = proveedor LioGames (opcion 2) =====
-LIO_MEMBER_CODE = os.environ.get("LIO_MEMBER_CODE")
-LIO_SECRET = os.environ.get("LIO_SECRET")
-LIO_KEY_ID = os.environ.get("LIO_KEY_ID")
-LIO_SANDBOX = os.environ.get("LIO_SANDBOX") == "1"
-# 1 (por defecto) = solo Admin. 0 = cualquier usuario logueado
-LIO_SOLO_ADMIN = os.environ.get("LIO_SOLO_ADMIN", "1") != "0"
-URL_LIO = "https://distribution.liogames.com/api/v1"
-LIO_PRODUCT_ID = 65871  # Free Fire (LATAM)
-LIO_GAME_SLUG = "free-fire-global"  # Username API: no existe slug LATAM
-LIO_NAME_SERVER = os.environ.get("LIO_NAME_SERVER", "SAC")  # se envia como server_id (prueba LATAM)
-LIO_NAME_CHECK = os.environ.get("LIO_NAME_CHECK", "1") != "0"  # 0 = no consultar el nombre
-TCG_PREFIJO = "[TCG] "
+# Vigilante de pedidos pendientes (pendientes_tcg). Sirve TCG CO y TCG RG.
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")  # chat de Telegram del Admin para avisos de revision manual
 CHECK_TOKEN = os.environ.get("CHECK_TOKEN")      # opcional: protege /check-pendientes
 TCG_WATCHER = os.environ.get("TCG_WATCHER", "1") != "0"  # 0 = no iniciar el hilo vigilante
@@ -46,6 +33,7 @@ HEADERS_SB = {
 app = Flask(__name__)
 sesiones = {}
 
+# TiendaGift (colaboradores): precios ordinarios, sin markup extra
 PRODUCTOS = [
     {"id": 1,   "nombre": "100+10 💎",       "precio": 1},
     {"id": 127, "nombre": "200+20 💎",       "precio": 2},
@@ -60,32 +48,6 @@ PRODUCTOS = [
     {"id": 158, "nombre": "Pase Booyah",     "precio": 4},
 ]
 
-# costo = precio GOLD de LioGames (respaldo si falla la consulta en vivo); markup = ganancia de reventa
-LIO_PRODUCTOS = [
-    {"variation_id": 533711, "nombre": "110 Diamantes",   "costo": 0.67,  "markup": "0.21"},
-    {"variation_id": 533713, "nombre": "341 Diamantes",   "costo": 2.01,  "markup": "0.21"},
-    {"variation_id": 533715, "nombre": "572 Diamantes",   "costo": 3.40,  "markup": "0.15"},
-    {"variation_id": 533717, "nombre": "1166 Diamantes",  "costo": 6.31,  "markup": "0.15"},
-    {"variation_id": 533719, "nombre": "2398 Diamantes",  "costo": 12.52, "markup": "0.15"},
-    {"variation_id": 533720, "nombre": "6160 Diamantes",  "costo": 31.88, "markup": "0.11"},
-    {"variation_id": 533724, "nombre": "Tarjeta Mensual", "costo": 9.69,  "markup": "0.15"},
-]
-
-# ===== TCG Roblox (US): tarjetas de regalo en USD (NO Robux). Sin ID de jugador. =====
-ROBLOX_PRODUCT_ID = 535408
-# costo = GOLD de LioGames (respaldo); markup en % para que el precio siga al costo si Lio lo cambia.
-# 75/100/200 USD (535419/535420/535421) y 5 USD (535412) quedan fuera del menu.
-ROBLOX_PRODUCTOS = [
-    {"variation_id": 535413, "nombre": "Roblox US 10 USD", "costo": 8.95,  "markup": "0.10"},
-    {"variation_id": 535414, "nombre": "Roblox US 15 USD", "costo": 14.01, "markup": "0.0635"},
-    {"variation_id": 535415, "nombre": "Roblox US 20 USD", "costo": 18.69, "markup": "0.0647"},
-    {"variation_id": 535416, "nombre": "Roblox US 25 USD", "costo": 22.25, "markup": "0.10"},
-    {"variation_id": 535417, "nombre": "Roblox US 30 USD", "costo": 28.15, "markup": "0.0568"},
-    {"variation_id": 535418, "nombre": "Roblox US 50 USD", "costo": 45.48, "markup": "0.0774"},
-]
-for _p in ROBLOX_PRODUCTOS:
-    _p.update(tipo="roblox", product_id=ROBLOX_PRODUCT_ID)
-
 # Boton para volver al menu desde cualquier paso
 MENU_BTN = "⬅️ Menu"
 MENU_TEXTOS = ("menu", "/menu", "/start", "⬅️ menu", "⬅ menu", "volver", "volver al menu")
@@ -98,6 +60,9 @@ def precio_reventa(costo, markup):
     valor = Decimal(str(costo)) * (Decimal("1") + Decimal(str(markup)))
     return float(valor.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
+def etiqueta_precio(p):
+    return f"{p['nombre']} ${p['precio']:.2f}"
+
 # Un candado por usuario para el paso de confirmar/cobrar
 _candados = {}
 _candados_lock = threading.Lock()
@@ -108,87 +73,7 @@ def candado_usuario(nombre):
             _candados[nombre] = threading.Lock()
         return _candados[nombre]
 
-def lio_firmar(cuerpo_bytes):
-    return hmac.new(LIO_SECRET.encode(), cuerpo_bytes, hashlib.sha256).hexdigest()
-
-def lio_post(ruta, payload, timeout=30):
-    cuerpo = json.dumps(payload, separators=(",", ":")).encode()
-    headers = {"Content-Type": "application/json", "x-liog-sign": lio_firmar(cuerpo)}
-    if LIO_KEY_ID:
-        headers["X-LIOG-KEY-ID"] = LIO_KEY_ID
-    return requests.post(f"{URL_LIO}{ruta}", data=cuerpo, headers=headers, timeout=timeout).json()
-
-def lio_productos_con_precio(lista=None, product_id=None):
-    """Precios GOLD en vivo; si falla, usa los precios fijos."""
-    lista = LIO_PRODUCTOS if lista is None else lista
-    product_id = product_id or LIO_PRODUCT_ID
-    productos = [dict(p) for p in lista]
-    try:
-        r = requests.get(f"{URL_LIO}/products/{product_id}/price-matrix", timeout=10).json()
-        precios = {row["variation_id"]: row.get("prices", {}).get("gold") for row in r.get("data", {}).get("rows", [])}
-        for p in productos:
-            if precios.get(p["variation_id"]):
-                p["costo"] = round(float(precios[p["variation_id"]]), 2)
-    except Exception:
-        pass
-    for p in productos:
-        p["precio"] = precio_reventa(p["costo"], p["markup"])
-    return productos
-
-def roblox_productos_con_precio():
-    return lio_productos_con_precio(ROBLOX_PRODUCTOS, ROBLOX_PRODUCT_ID)
-
-def lio_etiqueta(p):
-    return f"{p['nombre']} ${p['precio']:.2f}"
-
-def lio_estado(resp):
-    """Devuelve (estado_en_mayusculas, order_id) desde la respuesta de LioGames."""
-    data = resp.get("data") or {}
-    if isinstance(data, dict) and isinstance(data.get("order"), dict):
-        data = data["order"]
-    estado = str(data.get("status") or resp.get("code") or "").upper() if isinstance(data, dict) else str(resp.get("code", "")).upper()
-    order_id = None
-    if isinstance(data, dict):
-        for k in ("order_id", "id"):
-            v = data.get(k)
-            if isinstance(v, int) and not isinstance(v, bool):
-                order_id = v
-                break
-            if isinstance(v, str) and v.strip().isdigit():
-                order_id = int(v.strip())
-                break
-    return estado, order_id
-
-def _a_entero(v):
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str) and v.strip().isdigit():
-        return int(v.strip())
-    return None
-
-def lio_numero_panel(resp):
-    """Numero de pedido que muestra el panel de LioGames (p. ej. #678632). None si no viene."""
-    if not isinstance(resp, dict):
-        return None
-    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-    fuentes = [d for d in (data.get("order") if isinstance(data.get("order"), dict) else None, data, resp) if d]
-    for f in fuentes:
-        for k in ("order_number", "number", "order_no", "wc_order_id", "display_id"):
-            n = _a_entero(f.get(k))
-            if n is not None:
-                return n
-    for f in fuentes:
-        for k in ("reference", "order_reference", "dh_ref", "ref"):
-            v = f.get(k)
-            if isinstance(v, str):
-                m = re.match(r"^DH-\d{8}-(\d+)$", v.strip(), re.I)
-                if m:
-                    return int(m.group(1))
-    return None
-
-_CLAVES_SECRETAS = ("secret", "sign", "key", "token", "password", "member_code", "authorization")
+_CLAVES_SECRETAS = ("secret", "sign", "key", "token", "password", "member_code", "authorization", "api_key", "apikey")
 
 def _sin_secretos(obj):
     if isinstance(obj, dict):
@@ -197,169 +82,15 @@ def _sin_secretos(obj):
         return [_sin_secretos(v) for v in obj]
     return obj
 
-# ===== Codigo de tarjetas (Roblox): el campo exacto de LioGames aun no se conoce =====
-_K_CODIGO = {"code", "codes", "pin", "pins", "pincode", "pinnumber", "voucher", "vouchers", "vouchercode",
-             "vouchercodes", "serial", "serials", "serialnumber", "serialno", "sn", "cardcode", "cardcodes",
-             "cardnumber", "cardpin", "redeemcode", "redemptioncode", "giftcode", "giftcardcode", "claimcode",
-             "licensekey", "licensekeys", "cardkey", "productkey", "activationcode", "codigo", "codigos"}
-_K_CONTENEDOR = {"delivery", "deliveries", "deliverydata", "deliverydetails", "deliveryinfo", "delivered",
-                 "items", "cards", "giftcard", "giftcards", "voucherdata", "fulfillment", "fulfilment",
-                 "result", "results", "lines", "entries"}
-_K_NO_CODIGO = {"id", "orderid", "productid", "variationid", "status", "message", "name", "label", "title",
-                "type", "currency", "createdat", "updatedat", "date", "expiresat", "expiry", "expiration",
-                "product", "productname", "variation", "variationname", "url", "image", "note", "notes", "sku",
-                "price", "amount", "total", "quantity", "qty", "clientref", "reference", "ordernumber", "number",
-                "userid", "serverid", "membercode", "region", "country", "description", "instructions"}
-_RE_CODIGO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9\- ]{2,62})[A-Za-z0-9]$")
-_RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
-_RE_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}")
-_RE_GRUPOS = re.compile(r"^[A-Z0-9]{3,}(?:[- ][A-Z0-9]{3,})+$")
-_RE_ETIQUETA = re.compile(r"(?i)\b(c[oó]digo|code|pin|serial|s/?n|voucher|card(?:\s*number)?)\s*(?:no\.?|number|#)?\s*[:=#]\s*([A-Za-z0-9][A-Za-z0-9\-]{3,62}[A-Za-z0-9])")
-
 def _norm_clave(k):
     return re.sub(r"[^a-z0-9]", "", str(k).lower())
 
-def _clave_no_codigo(k):
-    """Campos que nunca son el codigo (ids, referencias, fechas...)."""
-    if k in _K_CODIGO:
-        return False
-    return (k in _K_NO_CODIGO or k.endswith("id") or k.endswith("ids") or "ref" in k
-            or "date" in k or "time" in k or k.endswith("at"))
-
-def parece_codigo(v):
-    """True si el valor parece un codigo de tarjeta (no un estado, fecha, uuid o id corto)."""
-    if isinstance(v, bool):
-        return False
-    if isinstance(v, int):
-        return v >= 100000
-    if not isinstance(v, str):
-        return False
-    v = v.strip()
-    if len(v) < 6 or len(v) > 64 or not _RE_CODIGO.match(v) or "  " in v:
-        return False
-    if _RE_UUID.match(v) or _RE_FECHA.match(v) or re.match(r"^DH-\d{8}-\d+$", v, re.I):
-        return False
-    return bool(re.search(r"\d", v)) or bool(_RE_GRUPOS.match(v))
-
-def _etiqueta_codigo(clave):
-    k = _norm_clave(clave)
-    if k.startswith("pin") or k == "cardpin":
-        return "PIN"
-    if k.startswith("serial") or k == "sn":
-        return "Serial"
-    return "Codigo"
-
-def _codigos_de_texto(texto, clave):
-    hallados = []
-    for m in _RE_ETIQUETA.finditer(texto):
-        lab = m.group(1).lower()
-        etiqueta = "PIN" if lab == "pin" else ("Serial" if lab.startswith("serial") or lab.replace("/", "") == "sn" else _etiqueta_codigo(clave))
-        if parece_codigo(m.group(2)):
-            hallados.append((etiqueta, m.group(2)))
-    if not hallados and parece_codigo(texto):
-        hallados.append((_etiqueta_codigo(clave), texto.strip()))
-    return hallados
-
-def extraer_codigos(resp, excluir=()):
-    """Busca de forma recursiva los codigos/PIN/serial en la respuesta de LioGames.
-    Devuelve [(etiqueta, valor, ruta)] sin repetidos."""
-    excluir = {str(x) for x in excluir if x is not None}
-    hallados = []
-
-    def agregar(etiqueta, valor, ruta):
-        valor = str(valor).strip()
-        if valor in excluir or any(valor == h[1] for h in hallados):
-            return
-        hallados.append((etiqueta, valor, ruta))
-
-    def visitar(obj, ruta, clave, en_contenedor, raiz):
-        k = _norm_clave(clave) if clave is not None else ""
-        if isinstance(obj, dict):
-            for ck, cv in obj.items():
-                if raiz and ck in ("code", "message", "ok"):
-                    continue  # code de la raiz = codigo de estado de la API
-                nk = _norm_clave(ck)
-                visitar(cv, f"{ruta}.{ck}" if ruta else str(ck), ck,
-                        en_contenedor or nk in _K_CONTENEDOR or nk in _K_CODIGO, False)
-        elif isinstance(obj, list):
-            for i, cv in enumerate(obj):
-                visitar(cv, f"{ruta}[{i}]", clave, en_contenedor or k in _K_CONTENEDOR or k in _K_CODIGO, False)
-        elif _clave_no_codigo(k):
-            return
-        elif k in _K_CODIGO or k in _K_CONTENEDOR or en_contenedor:
-            if isinstance(obj, str):
-                for etiqueta, valor in _codigos_de_texto(obj, clave):
-                    agregar(etiqueta, valor, ruta)
-            elif parece_codigo(obj) and k in _K_CODIGO:
-                agregar(_etiqueta_codigo(clave), obj, ruta)
-
-    try:
-        visitar(resp, "", None, False, True)
-    except Exception:
-        pass
-    return hallados
-
-def _ocultar_codigos(obj, clave=None, en_contenedor=False):
-    """Para los logs: deja ver el campo pero no el codigo completo (quien lo vea lo podria canjear)."""
-    k = _norm_clave(clave) if clave is not None else ""
-    if isinstance(obj, dict):
-        return {ck: _ocultar_codigos(cv, ck, en_contenedor or _norm_clave(ck) in _K_CONTENEDOR or _norm_clave(ck) in _K_CODIGO)
-                for ck, cv in obj.items()}
-    if isinstance(obj, list):
-        return [_ocultar_codigos(cv, clave, en_contenedor) for cv in obj]
-    if _clave_no_codigo(k) or not (k in _K_CODIGO or en_contenedor):
-        return obj
-    if isinstance(obj, str) and (parece_codigo(obj) or _RE_ETIQUETA.search(obj)):
-        return f"{obj.strip()[:3]}***({len(obj.strip())})"
-    if isinstance(obj, int) and parece_codigo(obj):
-        return f"{str(obj)[:3]}***({len(str(obj))})"
-    return obj
-
-def lio_log(etiqueta, resp):
-    """Debug: imprime la respuesta completa en los logs de Render, sin secretos ni codigos completos."""
-    try:
-        print(f"[TCG DEBUG] {etiqueta}: {json.dumps(_ocultar_codigos(_sin_secretos(resp)), ensure_ascii=False)}", flush=True)
-    except Exception:
-        pass
-
-def _texto_codigos(codigos):
-    return "\n".join(f"{e}: {v}" for e, v, _ in codigos)
-
-LIO_EXITO = ("COMPLETED", "COMPLETE", "SUCCESS", "SUCCESSFUL", "DELIVERED", "DONE")
-LIO_PENDIENTE = ("PROCESSING", "PENDING", "ON-HOLD", "ON_HOLD", "QUEUED", "IN_PROGRESS")
-
-def lio_consultar(order_id=None, client_ref=None):
-    ruta = "/sandbox/order-status" if LIO_SANDBOX else "/order-status"
-    payload = {"member_code": LIO_MEMBER_CODE}
-    if order_id:
-        payload["order_id"] = order_id
-    if client_ref:
-        payload["client_ref"] = client_ref
-    resp = lio_post(ruta, payload, timeout=20)
-    lio_log("order-status", resp)
-    return resp
-
-def lio_nombre_jugador(id_jugador):
-    """Nombre solo informativo. Devuelve el nombre, o None si no hay / no se pudo consultar."""
-    if not LIO_NAME_CHECK:
-        return None
-    payload = {"member_code": LIO_MEMBER_CODE, "game": LIO_GAME_SLUG, "user_id": id_jugador}
-    if LIO_NAME_SERVER:
-        payload["server_id"] = LIO_NAME_SERVER
-    try:
-        resp = lio_post("/username-check", payload, timeout=15)
-    except Exception:
-        return None
-    if not isinstance(resp, dict) or not resp.get("ok"):
-        return None
-    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-    if resp.get("found", data.get("found")) is False:
-        return None
-    for fuente in (resp, data):
-        for k in ("username", "nickname", "name"):
-            if fuente.get(k):
-                return str(fuente[k])
-    return None
+def cobra_saldo(usuario, es_admin):
+    """Revendedores siempre pagan. El Admin solo si tiene un valor de saldo en su fila."""
+    if not es_admin:
+        return True
+    u = sb_get_usuario(usuario)
+    return bool(u) and u.get("saldo") is not None
 
 def sb_get_usuario(nombre):
     r = requests.get(
@@ -416,6 +147,7 @@ def sb_recargar_saldo(nombre, monto):
         json={"saldo": nuevo}
     )
     return nuevo
+
 def sb_crear_usuario(nombre, password):
     requests.post(
         f"{SUPABASE_URL}/rest/v1/usuarios",
@@ -425,11 +157,11 @@ def sb_crear_usuario(nombre, password):
 
 def sb_guardar_recarga(usuario, producto, monto, id_jugador, pedido_id):
     from datetime import datetime, timezone, timedelta
-    
+
     # Calculamos la hora exacta en UTC-5
     zona = timezone(timedelta(hours=-5))
     ahora_local = datetime.now(zona).strftime("%Y-%m-%dT%H:%M:%S")
-    
+
     requests.post(
         f"{SUPABASE_URL}/rest/v1/recargas",
         headers=HEADERS_SB,
@@ -445,22 +177,22 @@ def sb_guardar_recarga(usuario, producto, monto, id_jugador, pedido_id):
 
 def sb_get_recargas_hoy(usuario=None):
     from datetime import datetime, timezone, timedelta
-    
+
     zona = timezone(timedelta(hours=-5))
     ahora = datetime.now(zona)
-    
+
     # Creamos los límites del día actual en hora local
     inicio_local = ahora.strftime("%Y-%m-%dT00:00:00")
     fin_local = ahora.strftime("%Y-%m-%dT23:59:59")
-    
+
     url = f"{SUPABASE_URL}/rest/v1/recargas?fecha=gte.{inicio_local}&fecha=lte.{fin_local}&select=*&order=fecha.desc"
-    
+
     if usuario:
         url += f"&usuario=eq.{usuario}"
-        
+
     r = requests.get(url, headers=HEADERS_SB)
     return r.json()
-    
+
 
 def enviar(chat_id, texto, teclado=None):
     datos = {"chat_id": chat_id, "text": texto}
@@ -494,12 +226,17 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False):
             f"Bienvenido {usuario}\n\n"
             f"/recargar - Nueva recarga\n/saldo - Saldo tienda\n/reporte - Reportes\n/usuarios - Saldo por local\n"
             f"/asignar - Asignar saldo a local\n/nuevo - Crear usuario\n\n"
-            f"TCG (opcion 2):\n/tcg - Recarga TCG Free Fire\n/tcgroblox - Tarjeta Roblox USD TCG\n"
-            f"/tcgsaldo - Saldo TCG\n/tcgestado <pedido> - Estado de pedido TCG\n\n"
+            f"TCG CO:\n/tcgco - Recarga TCG CO Free Fire\n"
+            f"/tcgcosaldo - Saldo TCG CO\n/tcgcoestado <pedido> - Estado de pedido TCG CO\n\n"
+            f"TCG RG:\n/tcgrg - Recarga TCG RG Free Fire\n"
+            f"/tcgrgsaldo - Saldo TCG RG\n/tcgrgestado <pedido> - Estado de pedido TCG RG\n\n"
             f"/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
     else:
-        extra = ("\n/tcg - Recarga TCG Free Fire\n/tcgroblox - Tarjeta Roblox USD TCG\n/tcgestado <pedido> - Estado de pedido TCG"
-                 if not LIO_SOLO_ADMIN else "")
+        extra = ""
+        if not C1_SOLO_ADMIN:
+            extra += "\n/tcgco - Recarga TCG CO Free Fire\n/tcgcoestado <pedido> - Estado de pedido TCG CO"
+        if not RG_SOLO_ADMIN:
+            extra += "\n/tcgrg - Recarga TCG RG Free Fire\n/tcgrgestado <pedido> - Estado de pedido TCG RG"
         enviar(chat_id,
             f"Bienvenido {usuario}\nTu saldo: ${saldo}\n\n/recargar - Nueva recarga\n/saldo - Ver mi saldo\n"
             f"/reporte - Mis recargas de hoy{extra}\n\n/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
@@ -824,7 +561,15 @@ def webhook():
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
 
-    return webhook_lio(chat_id, texto, sesion, paso, usuario, es_admin, message_id)
+    r = webhook_c1(chat_id, texto, sesion, paso, usuario, es_admin)
+    if r is not None:
+        return r
+    r = webhook_rg(chat_id, texto, sesion, paso, usuario, es_admin)
+    if r is not None:
+        return r
+    enviar(chat_id, "Usa /recargar, /saldo o /reporte")
+    return {"status": "ok"}
+
 
 
 def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador):
@@ -858,98 +603,366 @@ def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador):
     sesiones[chat_id]["paso"] = "menu"
     return {"status": "ok"}
 
+# =====================================================================
+# ===== TCG CO = proveedor Central One (Free Fire LATAM, recarga directa) =====
+# Docs: centralone_api.md. Auth: Authorization: Bearer <C1_API_KEY>. Sin sandbox: todo pedido mueve saldo real.
+# =====================================================================
+C1_API_KEY = os.environ.get("C1_API_KEY")
+C1_URL = os.environ.get("C1_BASE_URL", "https://portal.centraloneglobal.com/api/v1").rstrip("/")
+C1_SOLO_ADMIN = os.environ.get("C1_SOLO_ADMIN", "1") != "0"   # 1 (defecto) = solo Admin
+C1_NAME_CHECK = os.environ.get("C1_NAME_CHECK", "1") != "0"   # 0 = no validar el ID/nombre
+C1_REGION = os.environ.get("C1_REGION", "LAT").upper()        # texto que debe tener la region/mercado del producto
+C1_PREFIJO = "[TCG CO] "
+C1_CMD = ("/tcgco", "/tcg2", "/central")
+C1_SALDO = ("/tcgcosaldo", "/tcg2saldo", "/centralsaldo")
+C1_ESTADO = ("/tcgcoestado", "/tcg2estado", "/centralestado")
+C1_CATALOGO = ("/tcgcocatalogo", "/tcg2catalogo")
+C1_CACHE_SEG = 15 * 60
 
-def lio_cobra_saldo(usuario, es_admin):
-    """Revendedores siempre pagan. El Admin solo si tiene un valor de saldo en su fila."""
-    if not es_admin:
-        return True
-    u = sb_get_usuario(usuario)
-    return bool(u) and u.get("saldo") is not None
+# Ganancia de reventa de TCG CO (facil de cambiar): paquete -> % sobre el costo de Central One
+C1_MARKUP = {110: "0.21", 341: "0.21", 572: "0.15", 1166: "0.15", 2398: "0.15", 6160: "0.11"}
+# Costos de respaldo (USD, 4 decimales como los da Central One) si el catalogo no responde
+C1_COSTOS = {110: "0.6667", 341: "1.9953", 572: "3.3737", 1166: "6.2666", 2398: "12.4369", 6160: "31.6532"}
+C1_PAQUETES = [110, 341, 572, 1166, 2398, 6160]
 
+C1_PEND = ("CREATED", "CONFIRMED", "PROCESSING", "PENDING", "RESERVED")
+C1_EXITO = ("COMPLETED",)
+C1_PARCIAL = ("PARTIALLY_COMPLETED",)
+C1_FALLO = ("FAILED", "CANCELLED", "REFUNDED")
 
-TCG_CMD = ("/tcg", "/lio")
-TCG_ROBLOX = ("/tcgroblox", "/roblox", "/lioroblox")
-TCG_SALDO = ("/tcgsaldo", "/liosaldo")
-TCG_ESTADO = ("/tcgestado", "/lioestado")
-refs_cortos = {}  # ref corta (8) -> client_ref completo, para /tcgestado
-panel_a_interno = {}  # numero del panel (#678632) -> id interno de la API (543453)
+C1_ERRORES = {
+    "insufficient_balance": "Saldo insuficiente en el proveedor TCG CO",
+    "insufficient_stock": "Sin stock en TCG CO por ahora",
+    "invalid_request": "Datos invalidos para TCG CO",
+    "invalid_api_key": "Llave de TCG CO invalida o inactiva",
+    "insufficient_scope": "La llave de TCG CO no tiene permiso para esto",
+    "not_found": "Producto no disponible en TCG CO",
+    "idempotency_key_reused": "Referencia repetida en TCG CO",
+    "rate_limited": "Demasiadas solicitudes a TCG CO, intenta en un minuto",
+}
 
+_c1_cache = {"t": 0, "items": None}
+c1_refs_cortos = {}   # ref corta (8) -> idempotency key completa
 
-def webhook_lio(chat_id, texto, sesion, paso, usuario, es_admin, message_id):
-    # ===== TCG (LioGames) =====
-    lio_activo = bool(es_admin or not LIO_SOLO_ADMIN)
+def _c1_ids_env():
+    """C1_IDS opcional: JSON {"110": "<product_id UUID>", ...} para fijar los productos a mano."""
+    try:
+        d = json.loads(os.environ.get("C1_IDS") or "{}")
+        return {int(k): str(v) for k, v in d.items() if v}
+    except Exception:
+        print("[TCG CO] C1_IDS no es un JSON valido; se ignora", flush=True)
+        return {}
 
-    modo = " (SANDBOX)" if LIO_SANDBOX else ""
-    if texto in TCG_CMD and lio_activo:
-        productos = lio_productos_con_precio()
-        sesiones[chat_id]["lio_productos"] = productos
-        sesiones[chat_id]["paso"] = "lio_elegir"
-        enviar(chat_id, f"TCG{modo}\nElige el monto:", botones([lio_etiqueta(p) for p in productos]))
+def c1_headers(idem=None):
+    h = {"Authorization": f"Bearer {C1_API_KEY}", "Content-Type": "application/json"}
+    if idem:
+        h["Idempotency-Key"] = idem
+    return h
+
+def _c1_json(r):
+    try:
+        d = r.json()
+        return d if isinstance(d, (dict, list)) else {}
+    except Exception:
+        return {}
+
+def c1_get(ruta, timeout=20):
+    r = requests.get(f"{C1_URL}{ruta}", headers=c1_headers(), timeout=timeout)
+    return r.status_code, _c1_json(r)
+
+def c1_post(ruta, cuerpo, idem=None, timeout=30):
+    r = requests.post(f"{C1_URL}{ruta}", json=cuerpo, headers=c1_headers(idem), timeout=timeout)
+    return r.status_code, _c1_json(r)
+
+def c1_log(etiqueta, status, resp):
+    try:
+        print(f"[TCG CO DEBUG] {etiqueta} HTTP {status}: {json.dumps(_sin_secretos(resp), ensure_ascii=False)}", flush=True)
+    except Exception:
+        pass
+
+def c1_error(resp):
+    """(code, texto en espanol) desde el sobre {"error": {...}}."""
+    err = resp.get("error") if isinstance(resp, dict) and isinstance(resp.get("error"), dict) else {}
+    code = str(err.get("code") or "")
+    return code, C1_ERRORES.get(code) or err.get("message") or "Error desconocido"
+
+# ---- catalogo y precios ----
+def c1_catalogo(forzar=False):
+    if not forzar and _c1_cache["items"] is not None and time.time() - _c1_cache["t"] < C1_CACHE_SEG:
+        return _c1_cache["items"]
+    try:
+        st, d = c1_get("/catalog", timeout=15)
+        if st == 200 and isinstance(d.get("items"), list):
+            _c1_cache.update(t=time.time(), items=d["items"])
+            return d["items"]
+        c1_log("catalog", st, d)
+    except Exception as e:
+        print(f"[TCG CO] catalogo no disponible: {e}", flush=True)
+    return _c1_cache["items"]  # ultima copia buena (o None)
+
+_C1_EXCLUIR = ("pase", "pass", "tarjeta", "card", "semanal", "mensual", "weekly", "monthly", "booyah", "pin", "voucher")
+
+def _c1_cantidades(nombre):
+    """Numeros del nombre, incluyendo sumas tipo 100+10."""
+    nums = set()
+    t = nombre.replace(".", "").replace(",", "")
+    for a, b in re.findall(r"(\d+)\s*\+\s*(\d+)", t):
+        nums.add(int(a) + int(b))
+    nums.update(int(x) for x in re.findall(r"\d+", t))
+    return nums
+
+def _c1_es_ff_region(it):
+    texto = " ".join(str(it.get(k) or "") for k in ("name", "product_family_name", "product_family_id", "sku")).lower()
+    if "free fire" not in texto and "freefire" not in texto.replace(" ", "").replace("-", ""):
+        return False
+    if any(w in texto for w in _C1_EXCLUIR):
+        return False
+    if not it.get("requires_target"):
+        return False  # buscamos recarga directa al ID, no PIN/gift card
+    reg = " ".join(str(it.get(k) or "") for k in ("region", "market", "name", "product_family_name")).upper()
+    return C1_REGION in reg
+
+def c1_emparejar(items):
+    """paquete -> item del catalogo. C1_IDS manda; si no, busca Free Fire de la region C1_REGION por cantidad (solo si es unico)."""
+    por_id = {str(it.get("product_id")): it for it in (items or [])}
+    fijos = _c1_ids_env()
+    res = {}
+    candidatos = [it for it in (items or []) if _c1_es_ff_region(it)]
+    for n in C1_PAQUETES:
+        if n in fijos:
+            res[n] = por_id.get(fijos[n]) or {"product_id": fijos[n]}
+            continue
+        hits = [it for it in candidatos if n in _c1_cantidades(str(it.get("name") or ""))]
+        if len(hits) == 1:
+            res[n] = hits[0]
+        elif len(hits) > 1:
+            print(f"[TCG CO] paquete {n}: {len(hits)} productos posibles, fija C1_IDS", flush=True)
+    return res
+
+def c1_productos_con_precio():
+    """Paquetes TCG CO que se pueden comprar ahora (con product_id), precio = costo vivo (o respaldo) + markup."""
+    items = c1_catalogo()
+    mapa = c1_emparejar(items)
+    productos = []
+    for n in C1_PAQUETES:
+        it = mapa.get(n)
+        if not it or not it.get("product_id"):
+            continue
+        if it.get("in_stock") is False:
+            continue
+        costo = C1_COSTOS[n]
+        try:
+            if it.get("reseller_price") not in (None, ""):
+                costo = str(Decimal(str(it["reseller_price"])))
+        except Exception:
+            pass
+        productos.append({
+            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo, "markup": C1_MARKUP[n],
+            "precio": precio_reventa(costo, C1_MARKUP[n]), "product_id": str(it["product_id"]),
+            "requires_target": it.get("requires_target", True),
+            "target_schema": it.get("target_schema") or [], "target_fields": it.get("target_fields") or [],
+        })
+    return productos
+
+_C1_CLAVES_ID = ("player_id", "playerid", "user_id", "userid", "uid", "id", "game_id", "gameid", "account_id", "id_jugador")
+
+def c1_target(p, id_jugador):
+    """(target_payload, campos_que_faltan). Lee target_schema del producto; no inventa campos."""
+    schema = list(p.get("target_schema") or [])
+    if not schema:
+        schema = [{"key": k, "type": "text"} for k in (p.get("target_fields") or [])]
+    if not schema:
+        if p.get("requires_target") is False:
+            return None, []
+        return {"player_id": id_jugador}, []  # sin catalogo: forma de la doc (si falta algo se rechaza sin cobrar)
+    payload, faltan = {}, []
+    for f in schema:
+        key = str(f.get("key") or "")
+        tipo = str(f.get("type") or "text").lower()
+        ops = f.get("options") or []
+        if tipo == "select":
+            if len(ops) == 1:
+                payload[key] = ops[0].get("value")
+                continue
+            region = [o for o in ops if C1_REGION in f"{o.get('value', '')} {o.get('label', '')}".upper()]
+            if len(region) == 1:
+                payload[key] = region[0].get("value")
+                continue
+            faltan.append(f.get("label") or key)
+        elif _norm_clave(key) in [_norm_clave(k) for k in _C1_CLAVES_ID]:
+            payload[key] = id_jugador
+        else:
+            faltan.append(f.get("label") or key)
+    return payload, faltan
+
+def c1_validar(p, payload):
+    """('valid'|'invalid'|'unverified'|None, nombre). Solo informativo."""
+    if not C1_NAME_CHECK or payload is None:
+        return None, None
+    try:
+        st, d = c1_post("/player/validate", {"product_id": p["product_id"], "target_payload": payload}, timeout=15)
+    except Exception:
+        return None, None
+    if st != 200 or not isinstance(d, dict):
+        return None, None
+    estado = str(d.get("status") or "").lower()
+    nombre = (d.get("player") or {}).get("name") if isinstance(d.get("player"), dict) else None
+    return estado or None, nombre
+
+# ---- pedidos ----
+def c1_pedido(resp):
+    if isinstance(resp, dict) and isinstance(resp.get("order"), dict):
+        return resp["order"]
+    return resp if isinstance(resp, dict) else {}
+
+def c1_clasificar(orden):
+    """Estado en mayusculas; una linea 'refunded' en un pedido completado cuenta como REFUNDED."""
+    estado = str(orden.get("status") or "").upper()
+    lineas = orden.get("items") if isinstance(orden.get("items"), list) else []
+    if estado in C1_EXITO and lineas and all(str(l.get("status") or "").lower() == "refunded" for l in lineas):
+        return "REFUNDED"
+    if estado in C1_EXITO and isinstance(orden.get("refund"), dict) and orden["refund"].get("scope") == "full" \
+            and orden["refund"].get("refunded"):
+        return "REFUNDED"
+    return estado
+
+def c1_motivo(orden):
+    f = orden.get("failure")
+    if not isinstance(f, dict):
+        for l in orden.get("items") or []:
+            if isinstance(l, dict) and isinstance(l.get("failure"), dict):
+                f = l["failure"]
+                break
+    if not isinstance(f, dict):
+        return ""
+    return str(f.get("message_es") or f.get("message") or f.get("code") or "")
+
+def c1_consultar(ref):
+    """GET /orders/{id o reference_code}. Devuelve (orden|None)."""
+    st, d = c1_get(f"/orders/{ref}", timeout=20)
+    c1_log("order-status", st, d)
+    return c1_pedido(d) if st == 200 else None
+
+def c1_buscar_por_nota(idem):
+    """Si no supimos el reference_code (sin respuesta al crear), lo buscamos por la nota = idempotency key."""
+    st, d = c1_get("/orders?limit=50", timeout=20)
+    if st != 200:
+        return None
+    for o in d.get("orders") or []:
+        if isinstance(o, dict) and o.get("reseller_note") == idem:
+            return o
+    return None
+
+def c1_crear(p, payload, idem):
+    """POST /orders con reintentos SEGUROS (misma Idempotency-Key). (status, resp) o (None, None) si nunca respondio."""
+    linea = {"catalog_item_id": p["product_id"], "quantity": 1}
+    if payload is not None:
+        linea["target_payload"] = payload
+    cuerpo = {"items": [linea], "note": idem}
+    ultimo = (None, None)
+    for intento in range(3):
+        try:
+            st, d = c1_post("/orders", cuerpo, idem=idem, timeout=30)
+            c1_log("order-create", st, d)
+            ultimo = (st, d)
+            if st < 500:
+                return st, d
+        except Exception as e:
+            print(f"[TCG CO] order-create sin respuesta (intento {intento + 1}): {e}", flush=True)
+        time.sleep(2)
+    return ultimo
+
+def c1_activo_para(es_admin):
+    return bool(es_admin or not C1_SOLO_ADMIN)
+
+def webhook_c1(chat_id, texto, sesion, paso, usuario, es_admin):
+    """Devuelve la respuesta si el mensaje es de TCG CO, o None para seguir con los demas."""
+    activo = c1_activo_para(es_admin)
+    partes = texto.split()
+    cmd = partes[0] if partes else ""
+    if not activo or not (cmd in C1_CMD + C1_SALDO + C1_ESTADO + C1_CATALOGO or paso.startswith("c1_")):
+        return None
+    if not C1_API_KEY:
+        enviar(chat_id, "TCG CO no esta configurado (falta C1_API_KEY en Render).")
+        sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
 
-    if texto in TCG_ROBLOX and lio_activo:
-        productos = roblox_productos_con_precio()
-        sesiones[chat_id]["rbx_productos"] = productos
-        sesiones[chat_id]["paso"] = "rbx_elegir"
-        enviar(chat_id, f"TCG{modo} - Roblox (US) tarjeta de regalo en USD\nElige la tarjeta:", botones([lio_etiqueta(p) for p in productos]))
-        return {"status": "ok"}
-
-    if paso == "rbx_elegir" and lio_activo:
-        productos = sesion.get("rbx_productos", [])
-        producto = next((p for p in productos if lio_etiqueta(p) == texto), None)
-        if not producto:
-            enviar(chat_id, "Elige una opcion valida.", botones([lio_etiqueta(p) for p in productos]))
+    if texto in C1_CMD:
+        productos = c1_productos_con_precio()
+        if not productos:
+            enviar(chat_id, "TCG CO: no pude cargar los paquetes de Free Fire del catalogo de Central One.\n"
+                            "Revisa con /tcgcocatalogo o fija C1_IDS en Render.")
             return {"status": "ok"}
-        saldo_txt = "-"
-        if lio_cobra_saldo(usuario, es_admin):
+        sesiones[chat_id]["c1_productos"] = productos
+        sesiones[chat_id]["paso"] = "c1_elegir"
+        enviar(chat_id, "TCG CO\nElige el monto:", botones([etiqueta_precio(p) for p in productos]))
+        return {"status": "ok"}
+
+    if cmd in C1_SALDO and es_admin:
+        try:
+            st, d = c1_get("/balance", timeout=20)
+            if st == 200:
+                enviar(chat_id, f"Saldo TCG CO: ${d.get('available_balance')} disponible\n"
+                                f"Retenido: ${d.get('held_balance')} | Total: ${d.get('total_balance')}")
+            else:
+                enviar(chat_id, f"Error TCG CO: {c1_error(d)[1]}")
+        except Exception:
+            enviar(chat_id, "No se pudo consultar el saldo de TCG CO.")
+        return {"status": "ok"}
+
+    if cmd in C1_CATALOGO and es_admin:
+        return c1_mostrar_catalogo(chat_id)
+
+    if cmd in C1_ESTADO:
+        if len(partes) < 2:
+            sesiones[chat_id]["paso"] = "c1_estado_pedir"
+            enviar(chat_id, "Escribe el numero de pedido TCG CO:", teclado_menu())
+            return {"status": "ok"}
+        return c1_estado(chat_id, partes[1])
+
+    if paso == "c1_estado_pedir":
+        sesiones[chat_id]["paso"] = "menu"
+        return c1_estado(chat_id, texto.strip())
+
+    if paso == "c1_elegir":
+        productos = sesion.get("c1_productos", [])
+        producto = next((p for p in productos if etiqueta_precio(p) == texto), None)
+        if not producto:
+            enviar(chat_id, "Elige una opcion valida.", botones([etiqueta_precio(p) for p in productos]))
+            return {"status": "ok"}
+        if cobra_saldo(usuario, es_admin):
             u = sb_get_usuario(usuario)
             if float(u["saldo"]) <= 0 or producto["precio"] > float(u["saldo"]):
                 enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
                 sesiones[chat_id]["paso"] = "menu"
                 return {"status": "ok"}
-            saldo_txt = u["saldo"]
-        sesiones[chat_id]["lio_producto"] = producto
-        sesiones[chat_id]["lio_id_jugador"] = "-"
-        sesiones[chat_id]["lio_nombre"] = None
-        sesiones[chat_id]["paso"] = "lio_confirmar"
-        enviar(chat_id,
-            f"Confirma la compra TCG:\n\n"
-            f"{producto['nombre']} (tarjeta de regalo)\n"
-            f"Precio: ${producto['precio']:.2f}\n"
-            f"Tu saldo: ${saldo_txt}\n\n"
-            f"Confirmas?",
-            botones(["Confirmar", "Cancelar"])
-        )
-        return {"status": "ok"}
-
-    if paso == "lio_elegir" and lio_activo:
-        productos = sesion.get("lio_productos", [])
-        producto = next((p for p in productos if lio_etiqueta(p) == texto), None)
-        if not producto:
-            enviar(chat_id, "Elige una opcion valida.", botones([lio_etiqueta(p) for p in productos]))
+        _, faltan = c1_target(producto, "0")
+        if faltan:
+            enviar(chat_id, f"Este paquete pide datos que el bot no maneja: {', '.join(map(str, faltan))}.\nUsa el portal de Central One.")
+            sesiones[chat_id]["paso"] = "menu"
             return {"status": "ok"}
-        if lio_cobra_saldo(usuario, es_admin):
-            u = sb_get_usuario(usuario)
-            if float(u["saldo"]) <= 0 or producto["precio"] > float(u["saldo"]):
-                enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
-                sesiones[chat_id]["paso"] = "menu"
-                return {"status": "ok"}
-        sesiones[chat_id]["lio_producto"] = producto
-        sesiones[chat_id]["paso"] = "lio_pedir_id"
-        enviar(chat_id, f"{TCG_PREFIJO}{lio_etiqueta(producto)}\n\nEscribe el ID del jugador en Free Fire:", teclado_menu())
+        sesiones[chat_id]["c1_producto"] = producto
+        sesiones[chat_id]["paso"] = "c1_pedir_id"
+        enviar(chat_id, f"{C1_PREFIJO}{etiqueta_precio(producto)}\n\nEscribe el ID del jugador en Free Fire:", teclado_menu())
         return {"status": "ok"}
 
-    if paso == "lio_pedir_id" and lio_activo:
-        nombre_jugador = lio_nombre_jugador(texto)
-        linea_nombre = f"Jugador (verificar): {nombre_jugador}" if nombre_jugador else "Nombre: no disponible"
-        sesiones[chat_id]["lio_id_jugador"] = texto
-        sesiones[chat_id]["lio_nombre"] = nombre_jugador
-        sesiones[chat_id]["paso"] = "lio_confirmar"
-        p = sesion["lio_producto"]
+    if paso == "c1_pedir_id":
+        p = sesion["c1_producto"]
+        payload, _ = c1_target(p, texto)
+        estado_id, nombre = c1_validar(p, payload)
+        if estado_id == "valid" and nombre:
+            linea = f"Jugador (verificar): {nombre}"
+        elif estado_id == "invalid":
+            linea = "⚠️ Central One dice que este ID NO existe en esta region. Si confirmas, la recarga fallara y se te devuelve el saldo."
+        else:
+            linea = "Nombre: no disponible"
+        sesiones[chat_id]["c1_id_jugador"] = texto
+        sesiones[chat_id]["c1_nombre"] = nombre if estado_id == "valid" else None
+        sesiones[chat_id]["paso"] = "c1_confirmar"
         enviar(chat_id,
-            f"Confirma la recarga TCG:\n\n"
+            f"Confirma la recarga TCG CO:\n\n"
             f"ID: {texto}\n"
-            f"{linea_nombre}\n"
+            f"{linea}\n"
             f"{p['nombre']}\n"
             f"${p['precio']:.2f}\n\n"
             f"Confirmas?",
@@ -957,42 +970,39 @@ def webhook_lio(chat_id, texto, sesion, paso, usuario, es_admin, message_id):
         )
         return {"status": "ok"}
 
-    if paso == "lio_confirmar" and lio_activo:
+    if paso == "c1_confirmar":
         if texto != "Confirmar":
             sesiones[chat_id]["paso"] = "menu"
             enviar(chat_id, "Recarga cancelada.")
             return {"status": "ok"}
         sesiones[chat_id]["paso"] = "procesando"
         with candado_usuario(usuario):
-            return confirmar_lio(chat_id, usuario, es_admin, sesion)
+            return confirmar_c1(chat_id, usuario, es_admin, sesion)
 
-    if paso == "tcg_estado_pedir" and lio_activo:
-        sesiones[chat_id]["paso"] = "menu"
-        return tcg_estado(chat_id, texto.strip())
+    return None
 
-    return comandos_lio(chat_id, texto, sesion, usuario, es_admin, lio_activo)
+def c1_mostrar_catalogo(chat_id):
+    items = c1_catalogo(forzar=True)
+    if items is None:
+        enviar(chat_id, "No se pudo leer el catalogo de TCG CO.")
+        return {"status": "ok"}
+    ff = [it for it in items if "free fire" in str(it.get("name") or "").lower() or "freefire" in str(it.get("sku") or "").lower().replace("-", "")]
+    mapa = c1_emparejar(items)
+    lineas = [f"Free Fire en tu catalogo TCG CO ({len(ff)}):"]
+    for it in ff[:40]:
+        lineas.append(f"- {it.get('name')} | {it.get('region') or it.get('market')} | ${it.get('reseller_price')} | "
+                      f"{'stock' if it.get('in_stock') else 'agotado'} | {it.get('product_id')}")
+    lineas.append("\nPaquetes del bot:")
+    for n in C1_PAQUETES:
+        it = mapa.get(n)
+        lineas.append(f"{n}: {it.get('name', it.get('product_id')) if it else 'NO ENCONTRADO'}")
+    enviar(chat_id, "\n".join(lineas)[:4000])
+    return {"status": "ok"}
 
-
-LIO_FALLO = ("FAILED", "FAIL", "CANCELLED", "CANCELED", "REFUNDED", "REJECTED", "ERROR")
-
-def es_roblox(p):
-    return p.get("tipo") == "roblox" or str(p.get("producto") or p.get("nombre") or "").startswith("Roblox")
-
-def _linea_producto(nombre, id_jugador, roblox):
-    return nombre if roblox else f"{nombre} | ID: {id_jugador}"
-
-def _sin_codigo(chat_id, usuario, nombre, pedido):
-    """Completado pero sin codigo en la respuesta: el codigo esta en el panel de LioGames."""
-    if ADMIN_CHAT_ID and str(ADMIN_CHAT_ID) != str(chat_id):
-        _avisar_admin(f"Revisar: pedido TCG #{pedido} ({nombre}) de {usuario} completado pero el codigo no llego por la API. "
-                      f"Buscalo en el panel de LioGames y enviaselo.")
-
-def confirmar_lio(chat_id, usuario, es_admin, sesion):
-    p = sesion["lio_producto"]
-    roblox = es_roblox(p)
-    id_jugador = "-" if roblox else sesion["lio_id_jugador"]
-    cobra = lio_cobra_saldo(usuario, es_admin)
-    # Cobro por adelantado (atomico): si no alcanza, no se hace el pedido
+def confirmar_c1(chat_id, usuario, es_admin, sesion):
+    p = sesion["c1_producto"]
+    id_jugador = sesion["c1_id_jugador"]
+    cobra = cobra_saldo(usuario, es_admin)
     if cobra:
         u = sb_get_usuario(usuario)
         if float(u["saldo"]) <= 0 or p["precio"] > float(u["saldo"]):
@@ -1012,217 +1022,809 @@ def confirmar_lio(chat_id, usuario, es_admin, sesion):
         if cobra:
             try:
                 sb_recargar_saldo(usuario, p["precio"])
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[TCG CO] FALLO la devolucion a {usuario} ${p['precio']}: {e}", flush=True)
+                _avisar_admin(f"Revisar: no se pudo devolver ${p['precio']:.2f} a {usuario} (TCG CO).")
 
     def saldo_restante():
         if not cobra:
             return "-"
-        try:
-            return sb_get_usuario(usuario)["saldo"]
-        except Exception:
-            return "?"
+        return _saldo_de(usuario)
 
-    client_ref = str(uuid.uuid4())
-    ref_corta = client_ref[:8]
-    refs_cortos[ref_corta] = client_ref
-    enviar(chat_id, "Procesando compra TCG..." if roblox else "Procesando recarga TCG...")
-    payload = {
-        "member_code": LIO_MEMBER_CODE,
-        "product_id": p.get("product_id", LIO_PRODUCT_ID),
-        "variation_id": p["variation_id"],
-    }
-    if not roblox:
-        payload["user_id"] = id_jugador  # tarjetas (perfil no_input): sin user_id
-    payload["client_ref"] = client_ref
-    tipo = "roblox" if roblox else "ff"
-    respuestas = []
-    ruta = "/sandbox/order-create" if LIO_SANDBOX else "/order-create"
-    try:
-        resp = lio_post(ruta, payload, timeout=30)
-        lio_log("order-create", resp)
-    except Exception:
-        # No sabemos si el pedido entro: el cobro se mantiene y se registra para revisar
-        sb_guardar_recarga(usuario, f"{TCG_PREFIJO}{p['nombre']} (sin confirmar)", p["precio"], id_jugador, ref_corta)
-        vigilado = sb_pend_crear(chat_id, usuario, None, None, client_ref, ref_corta, p, cobra, id_jugador, tipo)
+    idem = "co-" + uuid.uuid4().hex
+    ref_corta = idem[3:11]
+    c1_refs_cortos[ref_corta] = idem
+    payload, _ = c1_target(p, id_jugador)
+    enviar(chat_id, "Procesando recarga TCG CO...")
+    st, resp = c1_crear(p, payload, idem)
+
+    if st is None or st >= 500:
+        # No sabemos si entro: el cobro se mantiene y el vigilante lo busca por la nota (= idempotency key)
+        sb_guardar_recarga(usuario, f"{C1_PREFIJO}{p['nombre']} (sin confirmar)", p["precio"], id_jugador, ref_corta)
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, ref_corta, p, cobra, id_jugador, "co")
         sesiones[chat_id]["paso"] = "menu"
         aviso = "\nTe aviso por aqui cuando se confirme." if vigilado else ""
-        enviar(chat_id, f"TCG no respondio. Ref: {ref_corta}\nRevisa con /tcgestado {ref_corta} antes de reintentar.\nTu saldo restante: ${saldo_restante()}{aviso}")
+        enviar(chat_id, f"TCG CO no respondio. Ref: {ref_corta}\nRevisa con /tcgcoestado {ref_corta} antes de reintentar.\n"
+                        f"Tu saldo restante: ${saldo_restante()}{aviso}")
         return {"status": "ok"}
 
-    respuestas.append(resp)
-    estado, order_id = lio_estado(resp)
-    panel = lio_numero_panel(resp)
-    if not resp.get("ok") and estado not in LIO_PENDIENTE:
+    orden = c1_pedido(resp)
+    if st not in (200, 201) or not orden.get("id"):
         devolver()
         sesiones[chat_id]["paso"] = "menu"
-        enviar(chat_id, f"Error TCG: {resp.get('code', '')} {resp.get('message', '')}".strip() + f"\nNo se cobro. Tu saldo restante: ${saldo_restante()}")
+        enviar(chat_id, f"Error TCG CO: {c1_error(resp)[1]}\nNo se cobro. Tu saldo restante: ${saldo_restante()}")
         return {"status": "ok"}
 
+    oid = orden.get("id")
+    pedido = orden.get("reference_code") or oid
+    estado = c1_clasificar(orden)
     intentos = 0
-    while estado in LIO_PENDIENTE and intentos < 5:
+    while estado in C1_PEND and intentos < 5:
         time.sleep(3)
         intentos += 1
         try:
-            r2 = lio_consultar(order_id=order_id, client_ref=client_ref)
-            respuestas.append(r2)
-            e2, o2 = lio_estado(r2)
-            if e2:
-                estado = e2
-            order_id = order_id or o2
-            panel = panel or lio_numero_panel(r2)
+            o2 = c1_consultar(oid)
+            if o2:
+                orden = o2
+                estado = c1_clasificar(o2) or estado
+                pedido = o2.get("reference_code") or pedido
         except Exception:
             pass
 
-    if panel is None:
-        # Ultimo intento: buscar el numero del panel por client_ref
-        try:
-            r3 = lio_consultar(client_ref=client_ref)
-            respuestas.append(r3)
-            panel = lio_numero_panel(r3)
-            if order_id is None:
-                order_id = lio_estado(r3)[1]
-        except Exception:
-            pass
-
-    if panel is not None and order_id is not None:
-        panel_a_interno[panel] = order_id
-    sesiones[chat_id]["tcg_ultimo"] = {"panel": panel, "interno": order_id, "client_ref": client_ref}
-    pedido = panel if panel is not None else (order_id if order_id is not None else ref_corta)
-    if estado in LIO_FALLO:
+    sesiones[chat_id]["tcgco_ultimo"] = {"pedido": pedido, "id": oid, "idem": idem}
+    if estado in C1_FALLO:
         devolver()
-        enviar(chat_id, f"Pedido TCG #{pedido} fallido ({estado}). No se cobro.\nTu saldo restante: ${saldo_restante()}")
+        motivo = c1_motivo(orden)
+        enviar(chat_id, f"Pedido TCG CO #{pedido} fallido ({estado}).{(' ' + motivo) if motivo else ''}\nNo se cobro.\n"
+                        f"Tu saldo restante: ${saldo_restante()}")
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
-    sb_guardar_recarga(usuario, f"{TCG_PREFIJO}{p['nombre']}", p["precio"], id_jugador, pedido)
-    nombre_jug = sesion.get("lio_nombre") or id_jugador
-    if roblox and estado in LIO_EXITO:
-        excluir = (client_ref, order_id, panel)
-        codigos = [c for r in respuestas for c in extraer_codigos(r, excluir)]
-        if not codigos:
-            # La entrega (codigo / S/N) puede venir solo en order-status
-            try:
-                r4 = lio_consultar(order_id=order_id, client_ref=client_ref) if order_id else lio_consultar(client_ref=client_ref)
-                codigos = extraer_codigos(r4, excluir)
-            except Exception:
-                pass
-        codigos = list({c[1]: c for c in codigos}.values())
-        if codigos:
-            print(f"[TCG DEBUG] codigo encontrado en: {', '.join(c[2] for c in codigos)}", flush=True)
-            enviar(chat_id,
-                f"Compra TCG exitosa!\n\n"
-                f"{p['nombre']}\n"
-                f"{_texto_codigos(codigos)}\n"
-                f"Pedido #: {pedido}\n"
-                f"Tu saldo restante: ${saldo_restante()}\n"
-                f"Operador: {usuario}"
-            )
-        else:
-            print(f"[TCG DEBUG] pedido {pedido} completado sin codigo en la respuesta", flush=True)
-            enviar(chat_id,
-                f"Compra TCG completada, pero el codigo no llego por la API.\n\n"
-                f"{p['nombre']}\n"
-                f"Pedido #: {pedido}\n"
-                f"Revisa el codigo en el panel de LioGames (pedido #{pedido}) o con /tcgestado {pedido}\n"
-                f"Tu saldo restante: ${saldo_restante()}\n"
-                f"Operador: {usuario}"
-            )
-            _sin_codigo(chat_id, usuario, p["nombre"], pedido)
-    elif estado in LIO_EXITO:
+
+    sb_guardar_recarga(usuario, f"{C1_PREFIJO}{p['nombre']}" + (" (PARCIAL)" if estado in C1_PARCIAL else ""),
+                       p["precio"], id_jugador, pedido)
+    if estado in C1_EXITO:
         enviar(chat_id,
-            f"Recarga TCG exitosa!\n\n"
-            f"Jugador: {nombre_jug}\n"
+            f"Recarga TCG CO exitosa!\n\n"
+            f"Jugador: {sesion.get('c1_nombre') or id_jugador}\n"
             f"{p['nombre']}\n"
             f"Pedido #: {pedido}\n"
             f"Tu saldo restante: ${saldo_restante()}\n"
             f"Operador: {usuario}"
         )
-    elif estado in LIO_PENDIENTE:
-        vigilado = sb_pend_crear(chat_id, usuario, order_id, panel, client_ref, pedido, p, cobra, id_jugador, tipo)
-        if roblox:
-            aviso = "\nTe aviso y te envio el codigo por aqui cuando termine." if vigilado else ""
-        else:
-            aviso = "\nTe aviso por aqui cuando termine." if vigilado else ""
+    elif estado in C1_PARCIAL:
+        _c1_aviso_parcial(chat_id, usuario, p["nombre"], id_jugador, pedido, saldo_restante())
+    else:
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, pedido, p, cobra, id_jugador, "co")
+        aviso = "\nTe aviso por aqui cuando termine." if vigilado else ""
         enviar(chat_id,
-            f"Pedido TCG en proceso.\n\n"
-            f"{_linea_producto(p['nombre'], id_jugador, roblox)}\n"
+            f"Pedido TCG CO en proceso.\n\n"
+            f"{p['nombre']} | ID: {id_jugador}\n"
             f"Pedido #{pedido}\n"
             f"Tu saldo restante: ${saldo_restante()}\n\n"
-            f"Consulta luego con:\n/tcgestado {pedido}{aviso}"
+            f"Consulta luego con:\n/tcgcoestado {pedido}{aviso}"
         )
-    else:
-        vigilado = sb_pend_crear(chat_id, usuario, order_id, panel, client_ref, pedido, p, cobra, id_jugador, tipo)
-        aviso = "\nTe aviso por aqui cuando termine." if vigilado else ""
-        enviar(chat_id, f"Pedido TCG #{pedido}: {estado or 'estado desconocido'}\nTu saldo restante: ${saldo_restante()}\nConsulta con /tcgestado {pedido}{aviso}")
     sesiones[chat_id]["paso"] = "menu"
     return {"status": "ok"}
 
+def _c1_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
+    enviar(chat_id,
+        f"Pedido TCG CO #{pedido} entregado en parte (partially_completed).\n\n"
+        f"{producto} | ID: {id_jugador}\n"
+        f"No se devolvio saldo; el admin lo va a revisar.\n"
+        f"Tu saldo: ${saldo}")
+    if not (ADMIN_CHAT_ID and str(ADMIN_CHAT_ID) == str(chat_id)):
+        _avisar_admin(f"Revisar TCG CO: pedido #{pedido} entregado en parte (partially_completed).\n"
+                      f"Usuario: {usuario} | {producto} | ID: {id_jugador}. No se devolvio saldo.")
 
-def comandos_lio(chat_id, texto, sesion, usuario, es_admin, lio_activo):
-    if texto in TCG_SALDO and es_admin:
-        try:
-            resp = lio_post("/balance", {"member_code": LIO_MEMBER_CODE}, timeout=20)
-            data = resp.get("data") or {}
-            saldo = data.get("balance", data.get("wallet_balance", data)) if isinstance(data, dict) else data
-            if resp.get("ok"):
-                enviar(chat_id, f"Saldo TCG: ${saldo}")
+def c1_estado(chat_id, ref):
+    ref = ref.lstrip("#").strip()
+    try:
+        idem = c1_refs_cortos.get(ref) or (ref if ref.startswith(("c1-", "co-")) else None)
+        orden = c1_buscar_por_nota(idem) if idem else c1_consultar(ref)
+        if orden and idem and orden.get("id"):
+            orden = c1_consultar(orden["id"]) or orden
+        if not orden:
+            enviar(chat_id, f"Pedido TCG CO #{ref} no encontrado.")
+            return {"status": "ok"}
+        motivo = c1_motivo(orden)
+        enviar(chat_id, f"Pedido TCG CO #{orden.get('reference_code') or ref}\nEstado: {c1_clasificar(orden) or 'desconocido'}"
+                        + (f"\nMotivo: {motivo}" if motivo else ""))
+    except Exception:
+        enviar(chat_id, "No se pudo consultar el estado en TCG CO.")
+    return {"status": "ok"}
+
+# ---- vigilante TCG CO ----
+def es_fila_c1(fila):
+    t = str(fila.get("tipo") or "")
+    ref = str(fila.get("client_ref") or "")
+    return t in ("c1", "co") or ref.startswith(("c1-", "co-"))
+
+def _c1_toca_revisar(fila):
+    """Docs: sondear cada 30 s los primeros 5 min y despues cada 5 min."""
+    from datetime import timedelta
+    ahora = ahora_utc()
+    if ahora - _creado_dt(fila) <= timedelta(minutes=5) or not fila.get("revisado"):
+        return True
+    try:
+        rev = datetime.fromisoformat(str(fila["revisado"]).replace("Z", "+00:00"))
+        return ahora - rev >= timedelta(minutes=5)
+    except Exception:
+        return True
+
+def vigilar_fila_c1(fila):
+    if not C1_API_KEY:
+        return _vencido_manual(fila, "TCG CO")
+    if not _c1_toca_revisar(fila):
+        return None
+    fid = fila["id"]
+    if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
+        return None
+    idem, ref = fila.get("client_ref"), fila.get("pedido_ref")
+    sin_ref = ref == str(idem or "")[3:11]
+    orden = None
+    try:
+        if sin_ref:
+            o = c1_buscar_por_nota(idem)
+            orden = (c1_consultar(o["id"]) or o) if o and o.get("id") else None
+        else:
+            orden = c1_consultar(ref)
+            if not orden:  # respaldo: buscar por la nota (= idempotency key) y consultar por UUID
+                o = c1_buscar_por_nota(idem)
+                orden = (c1_consultar(o["id"]) or o) if o and o.get("id") else None
+    except Exception:
+        orden = None
+    estado = c1_clasificar(orden) if orden else ""
+    pedido = (orden or {}).get("reference_code") or ref
+    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    monto = float(fila.get("monto") or 0)
+    linea = f"{fila['producto']} | ID: {fila.get('id_jugador')}"
+
+    if estado in C1_EXITO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "completado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{C1_PREFIJO}{fila['producto']}", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            enviar(chat_id, f"Recarga TCG CO completada\n\n{fila['producto']}\nID: {fila.get('id_jugador')}\nPedido #{pedido}\nTu saldo: ${saldo}")
+        return "completado"
+
+    if estado in C1_PARCIAL:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "parcial"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{C1_PREFIJO}{fila['producto']} (PARCIAL)", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            _c1_aviso_parcial(chat_id, usuario, fila["producto"], fila.get("id_jugador"), pedido, saldo)
+        return "parcial"
+
+    if estado in C1_FALLO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{C1_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0, "pedido_id": pedido})
+            motivo = c1_motivo(orden)
+            extra = f"\n{motivo}" if motivo else ""
+            if fila.get("cobrado"):
+                try:
+                    sb_recargar_saldo(usuario, monto)
+                    enviar(chat_id, f"Pedido TCG CO #{pedido} fallido ({estado}).{extra}\n\n{linea}\n"
+                                    f"Se te devolvieron ${monto:.2f}\nTu saldo: ${_saldo_de(usuario)}")
+                except Exception as e:
+                    print(f"[TCG CO WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
+                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (pedido TCG CO #{pedido}).")
             else:
-                enviar(chat_id, f"Error TCG: {resp.get('code', '')} {resp.get('message', '')}".strip())
+                enviar(chat_id, f"Pedido TCG CO #{pedido} fallido ({estado}).{extra}\n{linea}\nNo se cobro saldo.")
+        return "reembolsado"
+
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if vencido:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+            _avisar_admin(
+                f"Revision manual TCG CO: pedido #{pedido} lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+                f"Usuario: {usuario} | {linea}\n"
+                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+        return "revision_manual"
+    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
+    return None
+
+
+# =====================================================================
+# ===== TCG RG = proveedor RechargeGames (Free Fire LATAM, recarga directa) =====
+# Docs: https://api.rechargegame.games/docs  (notas en rechargegames_api.md)
+# Auth: header X-API-Key: gv_live_...  Base sin barra final (un POST a /v1/orders/ redirige 307 y se rompe).
+# =====================================================================
+RG_API_KEY = os.environ.get("RG_API_KEY")
+RG_URL = os.environ.get("RG_BASE_URL", "https://api.rechargegame.games").rstrip("/")
+RG_SOLO_ADMIN = os.environ.get("RG_SOLO_ADMIN", "1") != "0"   # 1 (defecto) = solo Admin
+RG_NAME_CHECK = os.environ.get("RG_NAME_CHECK", "1") != "0"   # 0 = no consultar region-check
+RG_TEST = os.environ.get("RG_TEST", "0") == "1"               # pedidos de prueba (no cobran, no entregan de verdad)
+RG_PREFIJO = "[TCG RG] "
+RG_CMD = ("/tcgrg",)
+RG_SALDO = ("/tcgrgsaldo",)
+RG_ESTADO = ("/tcgrgestado",)
+RG_CATALOGO = ("/tcgrgcatalogo",)
+RG_CACHE_SEG = 15 * 60
+RG_REGION = "LATAM"
+
+# Mismos markups que TCG CO: 110 y 341 +21%; 572/1166/2398 +15%; 6160 +11%
+RG_MARKUP = {110: "0.21", 341: "0.21", 572: "0.15", 1166: "0.15", 2398: "0.15", 6160: "0.11"}
+# Costos de respaldo (USD, lista publica de RG al 2026-11-11) si GET /v1/products no responde
+RG_COSTOS = {110: "0.68", 341: "2.04", 572: "3.43", 1166: "6.35", 2398: "12.65", 6160: "31.90"}
+RG_PAQUETES = [110, 341, 572, 1166, 2398, 6160]
+RG_KEYS = {
+    110: "topup/free-fire/latam/110 Diamonds",
+    341: "topup/free-fire/latam/341 Diamonds",
+    572: "topup/free-fire/latam/572 Diamonds",
+    1166: "topup/free-fire/latam/1166 Diamonds",
+    2398: "topup/free-fire/latam/2398 Diamonds",
+    6160: "topup/free-fire/latam/6160 Diamonds",
+}
+
+RG_PEND = ("PENDING",)
+RG_EXITO = ("DELIVERED", "COMPLETED")
+RG_PARCIAL = ("PARTIALLY_COMPLETED", "PARTIALLY_DELIVERED")
+RG_FALLO = ("FAILED", "CANCELLED", "CANCELED", "REFUNDED")
+
+RG_ERRORES = {
+    "insufficient_balance": "Saldo insuficiente en el proveedor TCG RG",
+    "out_of_stock": "Sin stock en TCG RG por ahora",
+    "unknown_product": "Producto no disponible en TCG RG",
+    "invalid_request": "Datos invalidos para TCG RG",
+    "missing_api_key": "Falta la llave de TCG RG",
+    "invalid_api_key": "Llave de TCG RG invalida o inactiva",
+    "resellers_only": "La cuenta de TCG RG no es de revendedor",
+    "not_found": "Pedido no encontrado en TCG RG",
+    "rate_limited": "Demasiadas solicitudes a TCG RG, intenta en un minuto",
+}
+
+_rg_cache = {"t": 0, "items": None}
+rg_refs_cortos = {}   # ref corta (8) -> buyer_ref completa
+
+def _rg_ids_env():
+    """RG_IDS opcional: JSON {"110": "topup/free-fire/latam/110 Diamonds", ...} para fijar las claves a mano."""
+    try:
+        d = json.loads(os.environ.get("RG_IDS") or "{}")
+        return {int(k): str(v) for k, v in d.items() if v}
+    except Exception:
+        print("[TCG RG] RG_IDS no es un JSON valido; se ignora", flush=True)
+        return {}
+
+def rg_headers():
+    return {"X-API-Key": RG_API_KEY, "Content-Type": "application/json"}
+
+def _rg_json(r):
+    try:
+        d = r.json()
+        return d if isinstance(d, (dict, list)) else {}
+    except Exception:
+        return {}
+
+def rg_get(ruta, timeout=20, auth=True):
+    # Nunca barra final: /v1/orders/ redirige 307 y rompe.
+    url = f"{RG_URL}{ruta}"
+    headers = rg_headers() if auth else {"Accept": "application/json"}
+    r = requests.get(url, headers=headers, timeout=timeout)
+    return r.status_code, _rg_json(r)
+
+def rg_post(ruta, cuerpo, timeout=30):
+    r = requests.post(f"{RG_URL}{ruta}", json=cuerpo, headers=rg_headers(), timeout=timeout)
+    return r.status_code, _rg_json(r)
+
+def rg_log(etiqueta, status, resp):
+    try:
+        print(f"[TCG RG DEBUG] {etiqueta} HTTP {status}: {json.dumps(_sin_secretos(resp), ensure_ascii=False)}", flush=True)
+    except Exception:
+        pass
+
+def rg_error(resp):
+    err = resp.get("error") if isinstance(resp, dict) and isinstance(resp.get("error"), dict) else {}
+    code = str(err.get("code") or "")
+    return code, RG_ERRORES.get(code) or err.get("message") or "Error desconocido"
+
+def rg_catalogo(forzar=False):
+    """GET /v1/products?game=free-fire. Cache ~15 min. Devuelve la lista plana de productos o None."""
+    if not forzar and _rg_cache["items"] is not None and time.time() - _rg_cache["t"] < RG_CACHE_SEG:
+        return _rg_cache["items"]
+    try:
+        st, d = rg_get("/v1/products?game=free-fire", timeout=15)
+        if st == 200 and isinstance(d, dict):
+            planos = []
+            for cat in d.get("categories") or []:
+                for grp in cat.get("groups") or []:
+                    for it in grp.get("products") or []:
+                        if not isinstance(it, dict):
+                            continue
+                        item = dict(it)
+                        item["_game"] = cat.get("slug") or ""
+                        item["_group"] = grp.get("slug") or ""
+                        planos.append(item)
+            _rg_cache.update(t=time.time(), items=planos)
+            return planos
+        rg_log("products", st, d)
+    except Exception as e:
+        print(f"[TCG RG] catalogo no disponible: {e}", flush=True)
+    return _rg_cache["items"]  # ultima copia buena (o None)
+
+def _rg_cantidades(nombre):
+    nums = set()
+    t = str(nombre or "").replace(".", "").replace(",", "")
+    for a, b in re.findall(r"(\d+)\s*\+\s*(\d+)", t):
+        nums.add(int(a) + int(b))
+    nums.update(int(x) for x in re.findall(r"\d+", t))
+    return nums
+
+def _rg_es_ff_latam(it):
+    key = str(it.get("product_key") or "").lower()
+    grupo = str(it.get("_group") or "").lower()
+    if "free-fire" not in key and "free fire" not in str(it.get("name") or "").lower():
+        return False
+    return grupo == "latam" or "/latam/" in key
+
+def rg_emparejar(items):
+    """paquete -> item del catalogo. RG_IDS manda; si no, busca Free Fire LATAM por cantidad (solo si es unico)."""
+    por_key = {str(it.get("product_key")): it for it in (items or []) if it.get("product_key")}
+    fijos = _rg_ids_env()
+    res = {}
+    candidatos = [it for it in (items or []) if _rg_es_ff_latam(it)]
+    for n in RG_PAQUETES:
+        if n in fijos:
+            res[n] = por_key.get(fijos[n]) or {"product_key": fijos[n], "name": f"{n} Diamonds"}
+            continue
+        hits = [it for it in candidatos if n in _rg_cantidades(str(it.get("name") or it.get("product_key") or ""))]
+        if len(hits) == 1:
+            res[n] = hits[0]
+        elif len(hits) > 1:
+            # desempate: clave por defecto
+            defk = RG_KEYS[n]
+            exact = [it for it in hits if it.get("product_key") == defk]
+            if len(exact) == 1:
+                res[n] = exact[0]
+            else:
+                print(f"[TCG RG] paquete {n}: {len(hits)} productos posibles, fija RG_IDS", flush=True)
+        elif RG_KEYS.get(n):
+            res[n] = por_key.get(RG_KEYS[n]) or {"product_key": RG_KEYS[n], "name": f"{n} Diamonds"}
+    return res
+
+def rg_productos_con_precio():
+    """Paquetes TCG RG. Precio = costo vivo (o respaldo publico) + markup. Las claves por defecto sirven sin catalogo."""
+    items = rg_catalogo()
+    mapa = rg_emparejar(items)
+    productos = []
+    for n in RG_PAQUETES:
+        it = mapa.get(n) or {"product_key": RG_KEYS[n], "name": f"{n} Diamonds"}
+        key = str(it.get("product_key") or RG_KEYS[n])
+        if it.get("out_of_stock") is True:
+            continue
+        costo = RG_COSTOS[n]
+        try:
+            if it.get("price") not in (None, ""):
+                costo = str(Decimal(str(it["price"])))
         except Exception:
-            enviar(chat_id, "No se pudo consultar el saldo de TCG.")
+            pass
+        productos.append({
+            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo, "markup": RG_MARKUP[n],
+            "precio": precio_reventa(costo, RG_MARKUP[n]), "product_key": key,
+            "product_label": it.get("name") or f"Free Fire {n} Diamonds",
+        })
+    return productos
+
+def rg_validar(id_jugador):
+    """('OK'|'WRONG_REGION'|...|None, nickname). Region-check es publico; el apodo NO es fiable."""
+    if not RG_NAME_CHECK:
+        return None, None
+    try:
+        st, d = rg_get(f"/v1/region-check?game=free-fire&uid={requests.utils.quote(str(id_jugador))}&region={RG_REGION}",
+                       timeout=15, auth=False)
+    except Exception:
+        return None, None
+    if st != 200 or not isinstance(d, dict):
+        return None, None
+    estado = str(d.get("status") or "") or None
+    nombre = d.get("nickname") or d.get("username") or d.get("name")
+    return estado, (str(nombre) if nombre else None)
+
+def rg_clasificar(orden):
+    return str((orden or {}).get("status") or "").upper()
+
+def rg_motivo(orden):
+    return str((orden or {}).get("failure_reason") or (orden or {}).get("delivery_note") or "") if orden else ""
+
+def rg_consultar(ref):
+    """GET /v1/orders/{order_id}. Devuelve la orden o None."""
+    if not ref:
+        return None
+    st, d = rg_get(f"/v1/orders/{ref}", timeout=20)
+    rg_log("order-status", st, d)
+    return d if st == 200 and isinstance(d, dict) else None
+
+def rg_buscar_por_ref(buyer_ref):
+    """GET /v1/orders?buyer_ref=... (idempotencia)."""
+    if not buyer_ref:
+        return None
+    st, d = rg_get(f"/v1/orders?buyer_ref={requests.utils.quote(str(buyer_ref))}", timeout=20)
+    rg_log("order-list", st, d)
+    if st != 200:
+        return None
+    if isinstance(d, dict):
+        for k in ("orders", "data", "items"):
+            if isinstance(d.get(k), list):
+                return d[k][0] if d[k] else None
+        if d.get("order_id"):
+            return d
+    if isinstance(d, list):
+        return d[0] if d else None
+    return None
+
+def rg_crear(p, id_jugador, buyer_ref):
+    """POST /v1/orders con reintentos SEGUROS (mismo buyer_ref). (status, resp) o (None, None) si nunca respondio."""
+    cuerpo = {
+        "product": f"Free Fire {p['paquete']} Diamonds",
+        "product_key": p["product_key"],
+        "region": RG_REGION,
+        "quantity": 1,
+        "player_id": str(id_jugador),
+        "buyer_ref": buyer_ref,
+    }
+    if RG_TEST:
+        cuerpo["test"] = True
+    ultimo = (None, None)
+    for intento in range(3):
+        try:
+            st, d = rg_post("/v1/orders", cuerpo, timeout=30)
+            rg_log("order-create", st, d)
+            ultimo = (st, d)
+            if st is not None and st < 500:
+                return st, d
+        except Exception as e:
+            print(f"[TCG RG] order-create sin respuesta (intento {intento + 1}): {e}", flush=True)
+        time.sleep(2)
+    return ultimo
+
+def rg_activo_para(es_admin):
+    return bool(es_admin or not RG_SOLO_ADMIN)
+
+def webhook_rg(chat_id, texto, sesion, paso, usuario, es_admin):
+    """Devuelve la respuesta si el mensaje es de TCG RG, o None para seguir con los demas."""
+    activo = rg_activo_para(es_admin)
+    partes = texto.split()
+    cmd = partes[0] if partes else ""
+    if not activo or not (cmd in RG_CMD + RG_SALDO + RG_ESTADO + RG_CATALOGO or paso.startswith("rg_")):
+        return None
+    if not RG_API_KEY:
+        enviar(chat_id, "TCG RG no esta configurado (falta RG_API_KEY en Render).")
+        sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
 
-    partes = texto.split()
-    if partes and partes[0] in TCG_ESTADO and lio_activo:
-        if len(partes) < 2:
-            sesiones[chat_id]["paso"] = "tcg_estado_pedir"
-            enviar(chat_id, "Escribe el numero de pedido TCG:", teclado_menu())
+    if texto in RG_CMD:
+        productos = rg_productos_con_precio()
+        if not productos:
+            enviar(chat_id, "TCG RG: no pude armar los paquetes de Free Fire.\n"
+                            "Revisa con /tcgrgcatalogo o fija RG_IDS en Render.")
             return {"status": "ok"}
-        return tcg_estado(chat_id, partes[1])
+        sesiones[chat_id]["rg_productos"] = productos
+        sesiones[chat_id]["paso"] = "rg_elegir"
+        enviar(chat_id, "TCG RG\nElige el monto:", botones([etiqueta_precio(p) for p in productos]))
+        return {"status": "ok"}
 
-    enviar(chat_id, "Usa /recargar, /saldo o /reporte")
-    return {"status": "ok"}
+    if cmd in RG_SALDO and es_admin:
+        try:
+            st, d = rg_get("/v1/balance", timeout=20)
+            if st == 200:
+                enviar(chat_id, f"Saldo TCG RG: ${d.get('balance_usdt')} USDT")
+            else:
+                enviar(chat_id, f"Error TCG RG: {rg_error(d)[1]}")
+        except Exception:
+            enviar(chat_id, "No se pudo consultar el saldo de TCG RG.")
+        return {"status": "ok"}
 
+    if cmd in RG_CATALOGO and es_admin:
+        return rg_mostrar_catalogo(chat_id)
 
-def _estado_valido(resp):
-    estado, _ = lio_estado(resp)
-    return bool(resp.get("ok")) and estado not in ("", "NOT_FOUND", "ORDER_NOT_FOUND")
+    if cmd in RG_ESTADO:
+        if len(partes) < 2:
+            sesiones[chat_id]["paso"] = "rg_estado_pedir"
+            enviar(chat_id, "Escribe el numero de pedido TCG RG:", teclado_menu())
+            return {"status": "ok"}
+        return rg_estado(chat_id, partes[1])
 
-def _es_respuesta_roblox(resp):
-    try:
-        t = json.dumps(resp).lower()
-    except Exception:
-        return False
-    return "roblox" in t or str(ROBLOX_PRODUCT_ID) in t
+    if paso == "rg_estado_pedir":
+        sesiones[chat_id]["paso"] = "menu"
+        return rg_estado(chat_id, texto.strip())
 
-def tcg_estado(chat_id, ref):
-    ref = ref.lstrip("#")
-    try:
-        if ref.isdigit() and ref not in refs_cortos:
-            n = int(ref)
-            resp = lio_consultar(order_id=n)
-            if not _estado_valido(resp) and n in panel_a_interno:
-                resp = lio_consultar(order_id=panel_a_interno[n])
-            if not _estado_valido(resp):
-                enviar(chat_id, f"Pedido TCG #{ref} no encontrado.")
+    if paso == "rg_elegir":
+        productos = sesion.get("rg_productos", [])
+        producto = next((p for p in productos if etiqueta_precio(p) == texto), None)
+        if not producto:
+            enviar(chat_id, "Elige una opcion valida.", botones([etiqueta_precio(p) for p in productos]))
+            return {"status": "ok"}
+        if cobra_saldo(usuario, es_admin):
+            u = sb_get_usuario(usuario)
+            if float(u["saldo"]) <= 0 or producto["precio"] > float(u["saldo"]):
+                enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+                sesiones[chat_id]["paso"] = "menu"
                 return {"status": "ok"}
+        sesiones[chat_id]["rg_producto"] = producto
+        sesiones[chat_id]["paso"] = "rg_pedir_id"
+        enviar(chat_id, f"{RG_PREFIJO}{etiqueta_precio(producto)}\n\nEscribe el ID del jugador en Free Fire:", teclado_menu())
+        return {"status": "ok"}
+
+    if paso == "rg_pedir_id":
+        p = sesion["rg_producto"]
+        estado_id, nombre = rg_validar(texto)
+        if estado_id == "OK" and nombre:
+            linea = f"Jugador (verificar, el nombre puede no ser exacto): {nombre}"
+        elif estado_id == "WRONG_REGION":
+            linea = "⚠️ RechargeGames indica que este ID no es de la region LATAM. Si confirmas, la recarga puede fallar y se te devuelve el saldo."
+        elif estado_id in ("UID_NOT_FOUND", "NO_LOCK"):
+            linea = "⚠️ RechargeGames no encontro este ID en LATAM. Si confirmas, la recarga puede fallar y se te devuelve el saldo."
         else:
-            completo = ref if len(ref) == 36 else refs_cortos.get(ref) or next((v for k, v in refs_cortos.items() if v.startswith(ref)), None)
-            if not completo:
-                enviar(chat_id, f"Pedido {ref} no encontrado.")
-                return {"status": "ok"}
-            resp = lio_consultar(client_ref=completo)
-        estado, order_id = lio_estado(resp)
-        panel = lio_numero_panel(resp) or next((p for p, i in panel_a_interno.items() if i == order_id), None)
-        texto_estado = f"Pedido TCG #{panel or order_id or ref}\nEstado: {estado or resp.get('message', 'desconocido')}"
-        if estado in LIO_EXITO and (_es_respuesta_roblox(resp) or str(LIO_PRODUCT_ID) not in json.dumps(resp)):
-            codigos = extraer_codigos(resp, (order_id, panel))
-            if codigos:
-                texto_estado += "\n" + _texto_codigos(codigos)
-        enviar(chat_id, texto_estado)
-    except Exception:
-        enviar(chat_id, "No se pudo consultar el estado en TCG.")
+            linea = "Nombre: no disponible"
+        sesiones[chat_id]["rg_id_jugador"] = texto
+        sesiones[chat_id]["rg_nombre"] = nombre if estado_id == "OK" else None
+        sesiones[chat_id]["paso"] = "rg_confirmar"
+        enviar(chat_id,
+            f"Confirma la recarga TCG RG:\n\n"
+            f"ID: {texto}\n"
+            f"{linea}\n"
+            f"{p['nombre']}\n"
+            f"${p['precio']:.2f}\n\n"
+            f"Confirmas?",
+            botones(["Confirmar", "Cancelar"])
+        )
+        return {"status": "ok"}
+
+    if paso == "rg_confirmar":
+        if texto != "Confirmar":
+            sesiones[chat_id]["paso"] = "menu"
+            enviar(chat_id, "Recarga cancelada.")
+            return {"status": "ok"}
+        sesiones[chat_id]["paso"] = "procesando"
+        with candado_usuario(usuario):
+            return confirmar_rg(chat_id, usuario, es_admin, sesion)
+
+    return None
+
+def rg_mostrar_catalogo(chat_id):
+    items = rg_catalogo(forzar=True)
+    vivos = bool(items)
+    if items is None:
+        enviar(chat_id, "No se pudo leer el catalogo vivo de TCG RG (GET /v1/products requiere la llave).\n"
+                        "Se usaran las claves y costos de respaldo (lista publica del 2026-11-11) hasta que responda.")
+        items = []
+    latam = [it for it in items if _rg_es_ff_latam(it)]
+    mapa = rg_emparejar(items)
+    lineas = [f"Free Fire LATAM en tu catalogo TCG RG ({len(latam)}):"]
+    for it in latam[:40]:
+        stock = "agotado" if it.get("out_of_stock") else "stock"
+        lineas.append(f"- {it.get('name')} | ${it.get('price')} | {stock} | {it.get('product_key')}")
+    if not vivos:
+        lineas.append("(catalogo vivo no disponible; se listan las claves de respaldo)")
+    lineas.append("\nPaquetes del bot:")
+    for n in RG_PAQUETES:
+        it = mapa.get(n)
+        if it and (it.get("name") or it.get("product_key")):
+            lineas.append(f"{n}: {it.get('name') or it.get('product_key')}")
+        else:
+            lineas.append(f"{n}: {RG_KEYS[n]} (respaldo)")
+    enviar(chat_id, "\n".join(lineas)[:4000])
     return {"status": "ok"}
+
+def confirmar_rg(chat_id, usuario, es_admin, sesion):
+    p = sesion["rg_producto"]
+    id_jugador = sesion["rg_id_jugador"]
+    cobra = cobra_saldo(usuario, es_admin)
+    if cobra:
+        u = sb_get_usuario(usuario)
+        if float(u["saldo"]) <= 0 or p["precio"] > float(u["saldo"]):
+            enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        try:
+            nuevo = sb_descontar_saldo(usuario, p["precio"])
+        except Exception:
+            nuevo = None
+        if nuevo is None:
+            enviar(chat_id, "Saldo insuficiente o no se pudo cobrar. Recarga cancelada.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+
+    def devolver():
+        if cobra:
+            try:
+                sb_recargar_saldo(usuario, p["precio"])
+            except Exception as e:
+                print(f"[TCG RG] FALLO la devolucion a {usuario} ${p['precio']}: {e}", flush=True)
+                _avisar_admin(f"Revisar: no se pudo devolver ${p['precio']:.2f} a {usuario} (TCG RG).")
+
+    def saldo_restante():
+        if not cobra:
+            return "-"
+        return _saldo_de(usuario)
+
+    # No empieza con "test:": en RG ese prefijo reserva el espacio de pedidos de prueba.
+    buyer_ref = "rg-" + uuid.uuid4().hex
+    ref_corta = buyer_ref[3:11]
+    rg_refs_cortos[ref_corta] = buyer_ref
+    enviar(chat_id, "Procesando recarga TCG RG...")
+    st, resp = rg_crear(p, id_jugador, buyer_ref)
+
+    if st is None or st >= 500:
+        # No sabemos si entro: el cobro se mantiene y el vigilante lo busca por buyer_ref
+        sb_guardar_recarga(usuario, f"{RG_PREFIJO}{p['nombre']} (sin confirmar)", p["precio"], id_jugador, ref_corta)
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, buyer_ref, ref_corta, p, cobra, id_jugador, "rg")
+        sesiones[chat_id]["paso"] = "menu"
+        aviso = "\nTe aviso por aqui cuando se confirme." if vigilado else ""
+        enviar(chat_id, f"TCG RG no respondio. Ref: {ref_corta}\nRevisa con /tcgrgestado {ref_corta} antes de reintentar.\n"
+                        f"Tu saldo restante: ${saldo_restante()}{aviso}")
+        return {"status": "ok"}
+
+    orden = resp if isinstance(resp, dict) else {}
+    if st not in (200, 201) or not (orden.get("order_id") or orden.get("id")):
+        devolver()
+        sesiones[chat_id]["paso"] = "menu"
+        enviar(chat_id, f"Error TCG RG: {rg_error(resp)[1]}\nNo se cobro. Tu saldo restante: ${saldo_restante()}")
+        return {"status": "ok"}
+
+    oid = orden.get("order_id") or orden.get("id")
+    pedido = oid
+    estado = rg_clasificar(orden)
+    intentos = 0
+    while estado in RG_PEND and intentos < 5:
+        time.sleep(3)
+        intentos += 1
+        try:
+            o2 = rg_consultar(oid)
+            if o2:
+                orden = o2
+                estado = rg_clasificar(o2) or estado
+                pedido = o2.get("order_id") or o2.get("id") or pedido
+        except Exception:
+            pass
+
+    sesiones[chat_id]["tcgrg_ultimo"] = {"pedido": pedido, "id": oid, "buyer_ref": buyer_ref}
+    if estado in RG_FALLO:
+        devolver()
+        motivo = rg_motivo(orden)
+        extra = f" {motivo}" if motivo else ""
+        enviar(chat_id, f"Pedido TCG RG #{pedido} fallido ({estado}).{extra}\nNo se cobro.\n"
+                        f"Tu saldo restante: ${saldo_restante()}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    sb_guardar_recarga(usuario, f"{RG_PREFIJO}{p['nombre']}" + (" (PARCIAL)" if estado in RG_PARCIAL else ""),
+                       p["precio"], id_jugador, pedido)
+    if estado in RG_EXITO:
+        enviar(chat_id,
+            f"Recarga TCG RG exitosa!\n\n"
+            f"Jugador: {sesion.get('rg_nombre') or id_jugador}\n"
+            f"{p['nombre']}\n"
+            f"Pedido #: {pedido}\n"
+            f"Tu saldo restante: ${saldo_restante()}\n"
+            f"Operador: {usuario}"
+        )
+    elif estado in RG_PARCIAL:
+        _rg_aviso_parcial(chat_id, usuario, p["nombre"], id_jugador, pedido, saldo_restante())
+    else:
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, buyer_ref, pedido, p, cobra, id_jugador, "rg")
+        aviso = "\nTe aviso por aqui cuando termine." if vigilado else ""
+        enviar(chat_id,
+            f"Pedido TCG RG en proceso.\n\n"
+            f"{p['nombre']} | ID: {id_jugador}\n"
+            f"Pedido #{pedido}\n"
+            f"Tu saldo restante: ${saldo_restante()}\n\n"
+            f"Consulta luego con:\n/tcgrgestado {pedido}{aviso}"
+        )
+    sesiones[chat_id]["paso"] = "menu"
+    return {"status": "ok"}
+
+def _rg_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
+    enviar(chat_id,
+        f"Pedido TCG RG #{pedido} entregado en parte (partially_completed).\n\n"
+        f"{producto} | ID: {id_jugador}\n"
+        f"No se devolvio saldo; el admin lo va a revisar.\n"
+        f"Tu saldo: ${saldo}")
+    if not (ADMIN_CHAT_ID and str(ADMIN_CHAT_ID) == str(chat_id)):
+        _avisar_admin(f"Revisar TCG RG: pedido #{pedido} entregado en parte (partially_completed).\n"
+                      f"Usuario: {usuario} | {producto} | ID: {id_jugador}. No se devolvio saldo.")
+
+def rg_estado(chat_id, ref):
+    ref = ref.lstrip("#").strip()
+    try:
+        buyer = rg_refs_cortos.get(ref) or (ref if ref.startswith("rg-") else None)
+        orden = rg_buscar_por_ref(buyer) if buyer else rg_consultar(ref)
+        if orden and buyer and (orden.get("order_id") or orden.get("id")):
+            orden = rg_consultar(orden.get("order_id") or orden.get("id")) or orden
+        if not orden:
+            enviar(chat_id, f"Pedido TCG RG #{ref} no encontrado.")
+            return {"status": "ok"}
+        motivo = rg_motivo(orden)
+        estado = rg_clasificar(orden) or "desconocido"
+        pedido = orden.get("order_id") or orden.get("id") or ref
+        extra = f"\nMotivo: {motivo}" if motivo and estado in RG_FALLO else ""
+        enviar(chat_id, f"Pedido TCG RG #{pedido}\nEstado: {estado}{extra}")
+    except Exception:
+        enviar(chat_id, "No se pudo consultar el estado en TCG RG.")
+    return {"status": "ok"}
+
+# ---- vigilante TCG RG ----
+def es_fila_rg(fila):
+    return fila.get("tipo") == "rg" or str(fila.get("client_ref") or "").startswith("rg-")
+
+def _rg_toca_revisar(fila):
+    """Sondear cada 30 s los primeros 5 min y despues cada 5 min."""
+    from datetime import timedelta
+    ahora = ahora_utc()
+    if ahora - _creado_dt(fila) <= timedelta(minutes=5) or not fila.get("revisado"):
+        return True
+    try:
+        rev = datetime.fromisoformat(str(fila["revisado"]).replace("Z", "+00:00"))
+        return ahora - rev >= timedelta(minutes=5)
+    except Exception:
+        return True
+
+def vigilar_fila_rg(fila):
+    if not RG_API_KEY:
+        return _vencido_manual(fila, "TCG RG")
+    if not _rg_toca_revisar(fila):
+        return None
+    fid = fila["id"]
+    if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
+        return None
+    buyer, ref = fila.get("client_ref"), fila.get("pedido_ref")
+    sin_ref = ref == str(buyer or "")[3:11]
+    orden = None
+    try:
+        if sin_ref:
+            o = rg_buscar_por_ref(buyer)
+            orden = (rg_consultar(o.get("order_id") or o.get("id")) or o) if o else None
+        else:
+            orden = rg_consultar(ref)
+            if not orden:
+                o = rg_buscar_por_ref(buyer)
+                orden = (rg_consultar(o.get("order_id") or o.get("id")) or o) if o else None
+    except Exception:
+        orden = None
+    estado = rg_clasificar(orden) if orden else ""
+    pedido = (orden or {}).get("order_id") or (orden or {}).get("id") or ref
+    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    monto = float(fila.get("monto") or 0)
+    linea = f"{fila['producto']} | ID: {fila.get('id_jugador')}"
+
+    if estado in RG_EXITO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "completado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RG_PREFIJO}{fila['producto']}", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            enviar(chat_id, f"Recarga TCG RG completada\n\n{fila['producto']}\nID: {fila.get('id_jugador')}\nPedido #{pedido}\nTu saldo: ${saldo}")
+        return "completado"
+
+    if estado in RG_PARCIAL:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "parcial"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RG_PREFIJO}{fila['producto']} (PARCIAL)", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            _rg_aviso_parcial(chat_id, usuario, fila["producto"], fila.get("id_jugador"), pedido, saldo)
+        return "parcial"
+
+    if estado in RG_FALLO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RG_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0, "pedido_id": pedido})
+            motivo = rg_motivo(orden)
+            extra = f"\n{motivo}" if motivo else ""
+            if fila.get("cobrado"):
+                try:
+                    sb_recargar_saldo(usuario, monto)
+                    enviar(chat_id, f"Pedido TCG RG #{pedido} fallido ({estado}).{extra}\n\n{linea}\n"
+                                    f"Se te devolvieron ${monto:.2f}\nTu saldo: ${_saldo_de(usuario)}")
+                except Exception as e:
+                    print(f"[TCG RG WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
+                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (pedido TCG RG #{pedido}).")
+            else:
+                enviar(chat_id, f"Pedido TCG RG #{pedido} fallido ({estado}).{extra}\n{linea}\nNo se cobro saldo.")
+        return "reembolsado"
+
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if vencido:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+            _avisar_admin(
+                f"Revision manual TCG RG: pedido #{pedido} lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+                f"Usuario: {usuario} | {linea}\n"
+                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+        return "revision_manual"
+    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
+    return None
 
 # ===== Vigilante de pedidos TCG pendientes (persistido en Supabase) =====
 URL_PEND = f"{SUPABASE_URL}/rest/v1/pendientes_tcg"
@@ -1343,102 +1945,41 @@ def _saldo_de(usuario):
 
 def vigilar_fila(fila):
     """Revisa un pendiente. Devuelve el estado final aplicado o None si sigue pendiente."""
+    if es_fila_c1(fila):
+        return vigilar_fila_c1(fila)
+    if es_fila_rg(fila):
+        return vigilar_fila_rg(fila)
+    # Filas viejas de LioGames (tipo ff/roblox u otras): ese proveedor ya no se consulta.
+    return vigilar_fila_retiro(fila)
+
+def _vencido_manual(fila, etiqueta):
+    """Si el pedido lleva mas de TCG_MAX_HORAS, pasa a revision manual y avisa al admin."""
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if not vencido:
+        return None
     fid = fila["id"]
-    # 1) Reclamar la fila (si otro worker la tomo, no hacemos nada)
     if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
         return None
-    internal = fila.get("internal_order_id")
-    try:
-        r = lio_consultar(order_id=internal) if internal else lio_consultar(client_ref=fila.get("client_ref"))
-        estado, oid = lio_estado(r)
-        panel = fila.get("panel_id") or lio_numero_panel(r)
-        if not r.get("ok"):
-            estado = ""
-    except Exception:
-        estado, oid, panel = "", None, fila.get("panel_id")
-    internal = internal or oid
-    if panel and internal:
-        panel_a_interno[panel] = internal
-    pedido = panel or internal or fila.get("pedido_ref")
-    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    pedido = fila.get("panel_id") or fila.get("internal_order_id") or fila.get("pedido_ref")
+    linea = f"{fila.get('producto')} | ID: {fila.get('id_jugador')}"
     monto = float(fila.get("monto") or 0)
-    roblox = (fila.get("tipo") == "roblox") or (not fila.get("tipo") and es_roblox(fila))
-    linea = _linea_producto(fila["producto"], fila.get("id_jugador"), roblox)
+    if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+        _avisar_admin(
+            f"Revision manual {etiqueta}: pedido #{pedido} lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+            f"Usuario: {fila.get('usuario')} | {linea}\n"
+            f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+    return "revision_manual"
 
-    if estado in LIO_EXITO and roblox:
-        if sb_pend_cambiar(fid, "revisando", {"estado": "completado", "internal_order_id": internal, "panel_id": panel}):
-            sb_marcar_recarga(usuario, fila.get("pedido_ref"), {"producto": f"{TCG_PREFIJO}{fila['producto']}", "pedido_id": pedido})
-            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
-            codigos = extraer_codigos(r, (fila.get("client_ref"), internal, panel))
-            if codigos:
-                print(f"[TCG DEBUG] codigo encontrado en: {', '.join(c[2] for c in codigos)}", flush=True)
-                enviar(chat_id,
-                    f"Compra TCG completada\n\n"
-                    f"{fila['producto']}\n"
-                    f"{_texto_codigos(codigos)}\n"
-                    f"Pedido #{pedido}\n"
-                    f"Tu saldo: ${saldo}")
-            else:
-                print(f"[TCG DEBUG] pedido {pedido} completado sin codigo en la respuesta", flush=True)
-                enviar(chat_id,
-                    f"Compra TCG completada, pero el codigo no llego por la API.\n\n"
-                    f"{fila['producto']}\n"
-                    f"Pedido #{pedido}\n"
-                    f"Revisa el codigo en el panel de LioGames (pedido #{pedido}) o con /tcgestado {pedido}\n"
-                    f"Tu saldo: ${saldo}")
-                _sin_codigo(chat_id, usuario, fila["producto"], pedido)
-        return "completado"
-
-    if estado in LIO_EXITO:
-        if sb_pend_cambiar(fid, "revisando", {"estado": "completado", "internal_order_id": internal, "panel_id": panel}):
-            sb_marcar_recarga(usuario, fila.get("pedido_ref"), {"producto": f"{TCG_PREFIJO}{fila['producto']}", "pedido_id": pedido})
-            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
-            enviar(chat_id,
-                f"Recarga TCG completada\n\n"
-                f"{fila['producto']}\n"
-                f"ID: {fila.get('id_jugador')}\n"
-                f"Pedido #{pedido}\n"
-                f"Tu saldo: ${saldo}")
-        return "completado"
-
-    if estado in LIO_FALLO:
-        # Marcar primero (atomico) y despues devolver: nunca se devuelve dos veces
-        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado", "internal_order_id": internal, "panel_id": panel}):
-            sb_marcar_recarga(usuario, fila.get("pedido_ref"), {"producto": f"{TCG_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0})
-            if fila.get("cobrado"):
-                try:
-                    sb_recargar_saldo(usuario, monto)
-                    enviar(chat_id,
-                        f"Pedido TCG #{pedido} fallido ({estado}).\n\n"
-                        f"{linea}\n"
-                        f"Se te devolvieron ${monto:.2f}\n"
-                        f"Tu saldo: ${_saldo_de(usuario)}")
-                except Exception as e:
-                    print(f"[TCG WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
-                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (pedido TCG #{pedido}).")
-            else:
-                enviar(chat_id, f"Pedido TCG #{pedido} fallido ({estado}).\n{linea}\nNo se cobro saldo.")
-        return "reembolsado"
-
-    # Sigue pendiente (o sin respuesta)
-    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
-    if vencido:
-        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual", "internal_order_id": internal, "panel_id": panel}):
-            _avisar_admin(
-                f"Revision manual TCG: pedido #{pedido} lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
-                f"Usuario: {usuario} | {linea}\n"
-                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
-        return "revision_manual"
-    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1,
-                                        "internal_order_id": internal, "panel_id": panel})
-    return None
+def vigilar_fila_retiro(fila):
+    """LioGames se retiro del bot. No se llama su API; a las 24 h pasa a revision manual."""
+    return _vencido_manual(fila, "LioGames (ya no esta en el bot)")
 
 _pasada_lock = threading.Lock()
 
 def watcher_pasada():
     """Una vuelta del vigilante. Devuelve un resumen."""
     resumen = {"revisados": 0, "finalizados": 0}
-    if not SUPABASE_URL or not LIO_MEMBER_CODE or not LIO_SECRET:
+    if not SUPABASE_URL or not (C1_API_KEY or RG_API_KEY):
         return resumen
     if not _pasada_lock.acquire(blocking=False):
         resumen["ocupado"] = True
@@ -1481,7 +2022,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v8", 200
+    return "Bot activo v10", 200
 
 iniciar_vigilante()
 
