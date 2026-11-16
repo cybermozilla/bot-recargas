@@ -48,6 +48,31 @@ PRODUCTOS = [
     {"id": 158, "nombre": "Pase Booyah",     "precio": 4},
 ]
 
+# =====================================================================
+# PRECIOS DE VENTA FIJOS de Free Fire (USD) - EDITA AQUI
+# Es lo que se le cobra al local. El costo del mayorista se consulta solo para
+# mostrar la ganancia en /tcgcocatalogo y /tcgrgcatalogo. Si un dia el costo
+# llega a ser igual o mayor que el precio de venta, ese paquete se BLOQUEA
+# (no se vende a perdida) y se avisa al Admin.
+# =====================================================================
+PRECIOS_CO = {   # TCG CO (Central One)
+    110: "0.82", 341: "2.45", 572: "3.94", 1166: "7.42", 2398: "14.35", 6160: "35.25",
+}
+PRECIOS_RG = {   # TCG RG (RechargeGames)
+    110: "0.85", 341: "2.50", 572: "4.00", 1166: "7.50", 2398: "14.50", 6160: "35.50",
+}
+
+# =====================================================================
+# PERFILES de usuario (columna usuarios.perfil en Supabase)
+#   cliente = clientes de Telegram: solo TiendaGift (/recargar)
+#   local   = tus locales/revendedores: TiendaGift + TCG CO + TCG RG
+#   El Admin siempre ve todo.
+# =====================================================================
+PERFIL_CLIENTE = "cliente"
+PERFIL_LOCAL = "local"
+PERFILES = (PERFIL_CLIENTE, PERFIL_LOCAL)
+NO_DISPONIBLE = "Esa opcion no esta disponible para tu cuenta."
+
 # Boton para volver al menu desde cualquier paso
 MENU_BTN = "⬅️ Menu"
 MENU_TEXTOS = ("menu", "/menu", "/start", "⬅️ menu", "⬅ menu", "volver", "volver al menu")
@@ -55,10 +80,6 @@ MENU_TEXTOS = ("menu", "/menu", "/start", "⬅️ menu", "⬅ menu", "volver", "
 def es_menu(texto):
     t = (texto or "").strip().lower()
     return t in MENU_TEXTOS or t.replace("⬅️", "").replace("⬅", "").strip() == "menu"
-
-def precio_reventa(costo, markup):
-    valor = Decimal(str(costo)) * (Decimal("1") + Decimal(str(markup)))
-    return float(valor.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 def etiqueta_precio(p):
     return f"{p['nombre']} ${p['precio']:.2f}"
@@ -148,12 +169,120 @@ def sb_recargar_saldo(nombre, monto):
     )
     return nuevo
 
-def sb_crear_usuario(nombre, password):
-    requests.post(
-        f"{SUPABASE_URL}/rest/v1/usuarios",
-        headers=HEADERS_SB,
-        json={"nombre": nombre, "password": password, "saldo": 0, "es_admin": False}
-    )
+def _falta_columna_perfil(r):
+    """True si Supabase responde que la columna 'perfil' no existe (falta correr supabase_rpc.sql)."""
+    try:
+        if r.status_code < 400:
+            return False
+        d = r.json()
+        txt = json.dumps(d).lower() if not isinstance(d, str) else d.lower()
+    except Exception:
+        txt = str(getattr(r, "text", "")).lower()
+    return "perfil" in txt
+
+_aviso_perfil = {"enviado": False}
+
+def aviso_falta_perfil():
+    """Avisa UNA vez al Admin que falta la columna perfil. Mientras tanto todos son 'cliente'."""
+    print("[PERFIL] La columna usuarios.perfil no existe; todos se tratan como 'cliente'. Corre supabase_rpc.sql", flush=True)
+    if not _aviso_perfil["enviado"]:
+        _aviso_perfil["enviado"] = True
+        _avisar_admin("Falta la columna 'perfil' en la tabla usuarios de Supabase. Mientras tanto todos los usuarios "
+                      "se tratan como 'cliente' (solo /recargar). Corre el SQL de supabase_rpc.sql.")
+
+def normalizar_perfil(valor):
+    v = str(valor or "").strip().lower()
+    return v if v in PERFILES else None
+
+def perfil_de_fila(u):
+    """Perfil de una fila de usuarios. Sin columna o valor raro -> 'cliente' (lo mas restringido)."""
+    if not u:
+        return PERFIL_CLIENTE
+    if "perfil" not in u:
+        aviso_falta_perfil()
+        return PERFIL_CLIENTE
+    return normalizar_perfil(u.get("perfil")) or PERFIL_CLIENTE
+
+def perfil_usuario(usuario, es_admin=False):
+    """Perfil actual leido de Supabase (asi un cambio con /perfil aplica al instante)."""
+    if es_admin:
+        return "admin"
+    try:
+        return perfil_de_fila(sb_get_usuario(usuario))
+    except Exception:
+        return PERFIL_CLIENTE
+
+def ve_mayoristas(usuario, es_admin):
+    """TCG CO / TCG RG: Admin siempre; los demas solo con perfil 'local'."""
+    return bool(es_admin) or perfil_usuario(usuario) == PERFIL_LOCAL
+
+def sb_crear_usuario(nombre, password, perfil=PERFIL_CLIENTE):
+    """Crea el usuario. Devuelve True si el perfil quedo guardado (False si falta la columna)."""
+    fila = {"nombre": nombre, "password": password, "saldo": 0, "es_admin": False, "perfil": perfil}
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/usuarios", headers=HEADERS_SB, json=fila)
+    if r is not None and _falta_columna_perfil(r):
+        aviso_falta_perfil()
+        fila.pop("perfil")
+        requests.post(f"{SUPABASE_URL}/rest/v1/usuarios", headers=HEADERS_SB, json=fila)
+        return False
+    return True
+
+def sb_cambiar_perfil(nombre, perfil):
+    """'ok' | 'sin_columna' | 'error'."""
+    r = requests.patch(f"{SUPABASE_URL}/rest/v1/usuarios?nombre=eq.{nombre}", headers=HEADERS_SB, json={"perfil": perfil})
+    if _falta_columna_perfil(r):
+        aviso_falta_perfil()
+        return "sin_columna"
+    return "ok" if r.status_code < 400 else "error"
+
+def sb_listar_locales():
+    """[(nombre, saldo, perfil|None)] de los usuarios no admin. perfil None = falta la columna."""
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/usuarios?select=nombre,saldo,perfil&es_admin=eq.false", headers=HEADERS_SB)
+    if _falta_columna_perfil(r):
+        aviso_falta_perfil()
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/usuarios?select=nombre,saldo&es_admin=eq.false", headers=HEADERS_SB)
+        return [(u["nombre"], u["saldo"], None) for u in r.json()]
+    return [(u["nombre"], u["saldo"], normalizar_perfil(u.get("perfil")) or PERFIL_CLIENTE) for u in r.json()]
+
+def texto_saldos_locales():
+    filas = sb_listar_locales()
+    msg = "Saldos por local:\n\n"
+    for nombre, saldo, perfil in filas:
+        msg += f"👤 {nombre}: ${saldo}" + (f" ({perfil})" if perfil else "") + "\n"
+    if filas and filas[0][2] is None:
+        msg += "\n⚠️ Falta la columna 'perfil' en Supabase: todos se tratan como cliente. Corre supabase_rpc.sql."
+    return msg
+
+def precio_venta(tabla, n):
+    return float(Decimal(str(tabla[n])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+def ganancia(costo, precio):
+    """(ganancia $, % sobre costo) con 2 decimales."""
+    c, p = Decimal(str(costo)), Decimal(str(precio))
+    g = (p - c).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    pct = ((p - c) / c * 100).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if c > 0 else Decimal("0")
+    return g, pct
+
+def linea_ganancia(costo, precio):
+    try:
+        g, pct = ganancia(costo, precio)
+    except Exception:
+        return f"costo ? -> venta ${precio:.2f}"
+    estado = " ⛔ BLOQUEADO (costo >= venta)" if g <= 0 else ""
+    return f"costo ${Decimal(str(costo)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)} -> venta ${precio:.2f} = ${g} ({pct}%){estado}"
+
+_avisos_perdida = set()
+
+def avisar_paquete_bloqueado(proveedor, n, costo, precio):
+    """Avisa al Admin (una vez por proveedor/paquete/costo) que un paquete quedo bloqueado."""
+    clave = (proveedor, n, str(costo))
+    print(f"[{proveedor}] paquete {n} BLOQUEADO: costo ${costo} >= venta ${precio:.2f}", flush=True)
+    if clave in _avisos_perdida:
+        return
+    _avisos_perdida.add(clave)
+    _avisar_admin(f"⚠️ {proveedor}: el paquete {n} Diamantes quedo BLOQUEADO porque el costo del mayorista "
+                  f"(${costo}) es igual o mayor que tu precio de venta (${precio:.2f}). Sube el precio en "
+                  f"PRECIOS_{'CO' if 'CO' in proveedor else 'RG'} (app.py) si quieres seguir vendiendolo.")
 
 def sb_guardar_recarga(usuario, producto, monto, id_jugador, pedido_id):
     from datetime import datetime, timezone, timedelta
@@ -220,12 +349,13 @@ def botones(opciones, menu=True):
 
 QUITAR_TECLADO = {"remove_keyboard": True}
 
-def menu_principal(chat_id, usuario, saldo, es_admin=False):
+def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
     if usuario == "Admin" or es_admin:
         enviar(chat_id,
             f"Bienvenido {usuario}\n\n"
             f"/recargar - Nueva recarga\n/saldo - Saldo tienda\n/reporte - Reportes\n/usuarios - Saldo por local\n"
-            f"/asignar - Asignar saldo a local\n/nuevo - Crear usuario\n\n"
+            f"/asignar - Asignar saldo a local\n/nuevo - Crear usuario (/nuevo local)\n"
+            f"/perfil <usuario> cliente|local - Cambiar perfil\n\n"
             f"TCG CO:\n/tcgco - Recarga TCG CO Free Fire\n"
             f"/tcgcosaldo - Saldo TCG CO\n/tcgcoestado <pedido> - Estado de pedido TCG CO\n\n"
             f"TCG RG:\n/tcgrg - Recarga TCG RG Free Fire\n"
@@ -233,10 +363,13 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False):
             f"/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
     else:
         extra = ""
-        if not C1_SOLO_ADMIN:
-            extra += "\n/tcgco - Recarga TCG CO Free Fire\n/tcgcoestado <pedido> - Estado de pedido TCG CO"
-        if not RG_SOLO_ADMIN:
-            extra += "\n/tcgrg - Recarga TCG RG Free Fire\n/tcgrgestado <pedido> - Estado de pedido TCG RG"
+        if perfil is None:
+            perfil = perfil_usuario(usuario)
+        if perfil == PERFIL_LOCAL:
+            if not C1_SOLO_ADMIN:
+                extra += "\n/tcgco - Recarga TCG CO Free Fire\n/tcgcoestado <pedido> - Estado de pedido TCG CO"
+            if not RG_SOLO_ADMIN:
+                extra += "\n/tcgrg - Recarga TCG RG Free Fire\n/tcgrgestado <pedido> - Estado de pedido TCG RG"
         enviar(chat_id,
             f"Bienvenido {usuario}\nTu saldo: ${saldo}\n\n/recargar - Nueva recarga\n/saldo - Ver mi saldo\n"
             f"/reporte - Mis recargas de hoy{extra}\n\n/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
@@ -249,14 +382,16 @@ def volver_menu(chat_id, sesion):
         enviar(chat_id, "Tu pedido sigue en proceso, te aviso por aqui cuando termine.")
     else:
         sesiones[chat_id] = {"paso": "menu", "usuario": usuario, "es_admin": es_admin}
-    saldo = "-"
+    saldo, perfil = "-", PERFIL_CLIENTE
     try:
         u = sb_get_usuario(usuario)
         if u and u.get("saldo") is not None:
             saldo = u["saldo"]
+        if not es_admin:
+            perfil = perfil_de_fila(u)
     except Exception:
         pass
-    menu_principal(chat_id, usuario, saldo, es_admin)
+    menu_principal(chat_id, usuario, saldo, es_admin, perfil)
     return {"status": "ok"}
 
 @app.route("/webhook", methods=["POST"])
@@ -307,7 +442,8 @@ def webhook():
                 "usuario": u["nombre"],
                 "es_admin": u["es_admin"]
             }
-            menu_principal(chat_id, u["nombre"], u["saldo"], u.get("es_admin"))
+            menu_principal(chat_id, u["nombre"], u["saldo"], u.get("es_admin"),
+                           None if u.get("es_admin") else perfil_de_fila(u))
         else:
             enviar(chat_id, "Usuario o contrasena incorrectos. Escribe /start para intentar de nuevo.")
             sesiones.pop(chat_id, None)
@@ -336,16 +472,11 @@ def webhook():
         if not es_admin:
             enviar(chat_id, "Solo el admin puede ver esto.")
             return {"status": "ok"}
-        r = requests.get(
-            f"{SUPABASE_URL}/rest/v1/usuarios?select=nombre,saldo&es_admin=eq.false",
-            headers=HEADERS_SB
-        )
-        usuarios_db = r.json()
-        msg = "Saldos por local:\n\n"
-        for u in usuarios_db:
-            msg += f"👤 {u['nombre']}: ${u['saldo']}\n"
-        enviar(chat_id, msg)
+        enviar(chat_id, texto_saldos_locales())
         return {"status": "ok"}
+
+    if texto.split()[:1] == ["/perfil"]:
+        return comando_perfil(chat_id, texto, es_admin)
 
     if texto == "/reporte":
         if es_admin:
@@ -367,15 +498,7 @@ def webhook():
 
     if paso == "reporte_tipo":
         if texto == "Saldos por local":
-            r = requests.get(
-                f"{SUPABASE_URL}/rest/v1/usuarios?select=nombre,saldo&es_admin=eq.false",
-                headers=HEADERS_SB
-            )
-            usuarios_db = r.json()
-            msg = "Saldos por local:\n\n"
-            for u in usuarios_db:
-                msg += f"👤 {u['nombre']}: ${u['saldo']}\n"
-            enviar(chat_id, msg)
+            enviar(chat_id, texto_saldos_locales())
             sesiones[chat_id]["paso"] = "menu"
         elif texto == "Ventas de hoy":
             r = requests.get(
@@ -405,12 +528,20 @@ def webhook():
         enviar(chat_id, msg)
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
-    if texto == "/nuevo":
+    if texto.split()[0:1] == ["/nuevo"]:
         if not es_admin:
             enviar(chat_id, "Solo el admin puede crear usuarios.")
             return {"status": "ok"}
+        partes = texto.split()
+        perfil_nuevo = PERFIL_CLIENTE
+        if len(partes) > 1:
+            perfil_nuevo = normalizar_perfil(partes[1])
+            if not perfil_nuevo:
+                enviar(chat_id, "Perfil no valido. Usa /nuevo (cliente) o /nuevo local")
+                return {"status": "ok"}
         sesiones[chat_id]["paso"] = "nuevo_nombre"
-        enviar(chat_id, "Escribe el nombre del nuevo usuario:", teclado_menu())
+        sesiones[chat_id]["nuevo_perfil"] = perfil_nuevo
+        enviar(chat_id, f"Nuevo usuario con perfil: {perfil_nuevo}\nEscribe el nombre del nuevo usuario:", teclado_menu())
         return {"status": "ok"}
 
     if paso == "nuevo_nombre":
@@ -459,15 +590,18 @@ def webhook():
             saldo_inicial = float(texto)
             nombre_nuevo = sesiones[chat_id]["nuevo_nombre"]
             pwd_final = sesiones[chat_id]["nuevo_password"]
-            sb_crear_usuario(nombre_nuevo, pwd_final)
+            perfil_nuevo = sesiones[chat_id].get("nuevo_perfil") or PERFIL_CLIENTE
+            guardado = sb_crear_usuario(nombre_nuevo, pwd_final, perfil_nuevo)
             if saldo_inicial > 0:
                 sb_recargar_saldo(nombre_nuevo, saldo_inicial)
             sesiones[chat_id]["paso"] = "menu"
+            nota = "" if guardado else "\n⚠️ Falta la columna 'perfil' en Supabase: queda como cliente hasta correr supabase_rpc.sql."
             enviar(chat_id,
                 f"Usuario creado!\n\n"
                 f"Nombre: {nombre_nuevo}\n"
                 f"Contrasena: {pwd_final}\n"
-                f"Saldo inicial: ${saldo_inicial}"
+                f"Saldo inicial: ${saldo_inicial}\n"
+                f"Perfil: {perfil_nuevo if guardado else PERFIL_CLIENTE}{nota}"
             )
         except:
             enviar(chat_id, "Escribe un numero valido.", teclado_menu())
@@ -572,6 +706,39 @@ def webhook():
 
 
 
+def comando_perfil(chat_id, texto, es_admin):
+    """/perfil <usuario|chat_id> cliente|local  (solo Admin)."""
+    if not es_admin:
+        enviar(chat_id, "Solo el admin puede cambiar perfiles.")
+        return {"status": "ok"}
+    partes = texto.split()
+    perfil = normalizar_perfil(partes[-1]) if len(partes) >= 3 else None
+    if not perfil:
+        enviar(chat_id, "Uso: /perfil <usuario o chat_id> cliente|local\n\n"
+                        "cliente = solo /recargar\nlocal = /recargar + TCG CO + TCG RG\n\n" + texto_saldos_locales())
+        return {"status": "ok"}
+    quien = " ".join(partes[1:-1])
+    u = sb_get_usuario(quien)
+    if not u and quien.lstrip("-").isdigit():
+        s = sesiones.get(int(quien)) or {}
+        if s.get("usuario"):
+            u = sb_get_usuario(s["usuario"])
+    if not u:
+        enviar(chat_id, f"No encontre el usuario '{quien}'. Usa el nombre exacto (mira /usuarios) o el chat_id de una sesion abierta.")
+        return {"status": "ok"}
+    if u.get("es_admin"):
+        enviar(chat_id, f"{u['nombre']} es Admin: siempre ve todas las opciones.")
+        return {"status": "ok"}
+    res = sb_cambiar_perfil(u["nombre"], perfil)
+    if res == "sin_columna":
+        enviar(chat_id, "Falta la columna 'perfil' en Supabase. Corre el SQL de supabase_rpc.sql y vuelve a intentar.")
+    elif res == "ok":
+        enviar(chat_id, f"Listo: {u['nombre']} ahora es {perfil}." +
+               (" Ve TiendaGift, TCG CO y TCG RG." if perfil == PERFIL_LOCAL else " Solo ve /recargar."))
+    else:
+        enviar(chat_id, "No se pudo cambiar el perfil. Intenta de nuevo.")
+    return {"status": "ok"}
+
 def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador):
     enviar(chat_id, "Procesando recarga...")
     try:
@@ -609,7 +776,7 @@ def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador):
 # =====================================================================
 C1_API_KEY = os.environ.get("C1_API_KEY")
 C1_URL = os.environ.get("C1_BASE_URL", "https://portal.centraloneglobal.com/api/v1").rstrip("/")
-C1_SOLO_ADMIN = os.environ.get("C1_SOLO_ADMIN", "1") != "0"   # 1 (defecto) = solo Admin
+C1_SOLO_ADMIN = os.environ.get("C1_SOLO_ADMIN", "0") == "1"   # 1 = forzar solo Admin; defecto: segun perfil (local)
 C1_NAME_CHECK = os.environ.get("C1_NAME_CHECK", "1") != "0"   # 0 = no validar el ID/nombre
 C1_REGION = os.environ.get("C1_REGION", "LAT").upper()        # texto que debe tener la region/mercado del producto
 C1_PREFIJO = "[TCG CO] "
@@ -619,8 +786,7 @@ C1_ESTADO = ("/tcgcoestado", "/tcg2estado", "/centralestado")
 C1_CATALOGO = ("/tcgcocatalogo", "/tcg2catalogo")
 C1_CACHE_SEG = 15 * 60
 
-# Ganancia de reventa de TCG CO (facil de cambiar): paquete -> % sobre el costo de Central One
-C1_MARKUP = {110: "0.21", 341: "0.21", 572: "0.15", 1166: "0.15", 2398: "0.15", 6160: "0.11"}
+# Precio de venta TCG CO: ver PRECIOS_CO arriba del archivo.
 # Costos de respaldo (USD, 4 decimales como los da Central One) si el catalogo no responde
 C1_COSTOS = {110: "0.6667", 341: "1.9953", 572: "3.3737", 1166: "6.2666", 2398: "12.4369", 6160: "31.6532"}
 C1_PAQUETES = [110, 341, 572, 1166, 2398, 6160]
@@ -740,7 +906,8 @@ def c1_emparejar(items):
     return res
 
 def c1_productos_con_precio():
-    """Paquetes TCG CO que se pueden comprar ahora (con product_id), precio = costo vivo (o respaldo) + markup."""
+    """Paquetes TCG CO que se pueden comprar ahora (con product_id). Precio = PRECIOS_CO (fijo).
+    Si el costo vivo (o de respaldo) es >= precio, el paquete se bloquea y se avisa al Admin."""
     items = c1_catalogo()
     mapa = c1_emparejar(items)
     productos = []
@@ -756,9 +923,13 @@ def c1_productos_con_precio():
                 costo = str(Decimal(str(it["reseller_price"])))
         except Exception:
             pass
+        precio = precio_venta(PRECIOS_CO, n)
+        if Decimal(str(costo)) >= Decimal(str(precio)):
+            avisar_paquete_bloqueado("TCG CO", n, costo, precio)
+            continue
         productos.append({
-            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo, "markup": C1_MARKUP[n],
-            "precio": precio_reventa(costo, C1_MARKUP[n]), "product_id": str(it["product_id"]),
+            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo,
+            "precio": precio, "product_id": str(it["product_id"]),
             "requires_target": it.get("requires_target", True),
             "target_schema": it.get("target_schema") or [], "target_fields": it.get("target_fields") or [],
         })
@@ -872,16 +1043,27 @@ def c1_crear(p, payload, idem):
         time.sleep(2)
     return ultimo
 
-def c1_activo_para(es_admin):
-    return bool(es_admin or not C1_SOLO_ADMIN)
+def c1_activo_para(usuario, es_admin):
+    if es_admin:
+        return True
+    return not C1_SOLO_ADMIN and ve_mayoristas(usuario, es_admin)
+
+def no_disponible(chat_id, usuario, es_admin):
+    """Opcion no permitida para el perfil: aviso amable + menu (sin nombrar mayoristas)."""
+    sesion = sesiones.get(chat_id, {})
+    if sesion.get("paso") != "procesando":
+        sesiones[chat_id] = {"paso": "menu", "usuario": usuario, "es_admin": es_admin}
+    enviar(chat_id, NO_DISPONIBLE)
+    return volver_menu(chat_id, sesiones[chat_id])
 
 def webhook_c1(chat_id, texto, sesion, paso, usuario, es_admin):
     """Devuelve la respuesta si el mensaje es de TCG CO, o None para seguir con los demas."""
-    activo = c1_activo_para(es_admin)
     partes = texto.split()
     cmd = partes[0] if partes else ""
-    if not activo or not (cmd in C1_CMD + C1_SALDO + C1_ESTADO + C1_CATALOGO or paso.startswith("c1_")):
+    if not (cmd in C1_CMD + C1_SALDO + C1_ESTADO + C1_CATALOGO or paso.startswith("c1_")):
         return None
+    if not c1_activo_para(usuario, es_admin):
+        return no_disponible(chat_id, usuario, es_admin)
     if not C1_API_KEY:
         enviar(chat_id, "TCG CO no esta configurado (falta C1_API_KEY en Render).")
         sesiones[chat_id]["paso"] = "menu"
@@ -992,10 +1174,14 @@ def c1_mostrar_catalogo(chat_id):
     for it in ff[:40]:
         lineas.append(f"- {it.get('name')} | {it.get('region') or it.get('market')} | ${it.get('reseller_price')} | "
                       f"{'stock' if it.get('in_stock') else 'agotado'} | {it.get('product_id')}")
-    lineas.append("\nPaquetes del bot:")
+    lineas.append("\nPaquetes del bot (costo -> venta = ganancia):")
     for n in C1_PAQUETES:
         it = mapa.get(n)
-        lineas.append(f"{n}: {it.get('name', it.get('product_id')) if it else 'NO ENCONTRADO'}")
+        if not it:
+            lineas.append(f"{n}: NO ENCONTRADO")
+            continue
+        costo = it.get("reseller_price") if it.get("reseller_price") not in (None, "") else C1_COSTOS[n]
+        lineas.append(f"{n}: {it.get('name', it.get('product_id'))}\n   " + linea_ganancia(costo, precio_venta(PRECIOS_CO, n)))
     enviar(chat_id, "\n".join(lineas)[:4000])
     return {"status": "ok"}
 
@@ -1229,7 +1415,7 @@ def vigilar_fila_c1(fila):
 # =====================================================================
 RG_API_KEY = os.environ.get("RG_API_KEY")
 RG_URL = os.environ.get("RG_BASE_URL", "https://api.rechargegame.games").rstrip("/")
-RG_SOLO_ADMIN = os.environ.get("RG_SOLO_ADMIN", "1") != "0"   # 1 (defecto) = solo Admin
+RG_SOLO_ADMIN = os.environ.get("RG_SOLO_ADMIN", "0") == "1"   # 1 = forzar solo Admin; defecto: segun perfil (local)
 RG_NAME_CHECK = os.environ.get("RG_NAME_CHECK", "1") != "0"   # 0 = no consultar region-check
 RG_TEST = os.environ.get("RG_TEST", "0") == "1"               # pedidos de prueba (no cobran, no entregan de verdad)
 RG_PREFIJO = "[TCG RG] "
@@ -1241,7 +1427,6 @@ RG_CACHE_SEG = 15 * 60
 RG_REGION = "LATAM"
 
 # Mismos markups que TCG CO: 110 y 341 +21%; 572/1166/2398 +15%; 6160 +11%
-RG_MARKUP = {110: "0.21", 341: "0.21", 572: "0.15", 1166: "0.15", 2398: "0.15", 6160: "0.11"}
 # Costos de respaldo (USD, lista publica de RG al 2026-11-11) si GET /v1/products no responde
 RG_COSTOS = {110: "0.68", 341: "2.04", 572: "3.43", 1166: "6.35", 2398: "12.65", 6160: "31.90"}
 RG_PAQUETES = [110, 341, 572, 1166, 2398, 6160]
@@ -1380,7 +1565,8 @@ def rg_emparejar(items):
     return res
 
 def rg_productos_con_precio():
-    """Paquetes TCG RG. Precio = costo vivo (o respaldo publico) + markup. Las claves por defecto sirven sin catalogo."""
+    """Paquetes TCG RG. Precio = PRECIOS_RG (fijo). Las claves por defecto sirven sin catalogo.
+    Si el costo vivo (o de respaldo) es >= precio, el paquete se bloquea y se avisa al Admin."""
     items = rg_catalogo()
     mapa = rg_emparejar(items)
     productos = []
@@ -1395,9 +1581,13 @@ def rg_productos_con_precio():
                 costo = str(Decimal(str(it["price"])))
         except Exception:
             pass
+        precio = precio_venta(PRECIOS_RG, n)
+        if Decimal(str(costo)) >= Decimal(str(precio)):
+            avisar_paquete_bloqueado("TCG RG", n, costo, precio)
+            continue
         productos.append({
-            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo, "markup": RG_MARKUP[n],
-            "precio": precio_reventa(costo, RG_MARKUP[n]), "product_key": key,
+            "paquete": n, "nombre": f"{n} Diamantes", "costo": costo,
+            "precio": precio, "product_key": key,
             "product_label": it.get("name") or f"Free Fire {n} Diamonds",
         })
     return productos
@@ -1474,16 +1664,19 @@ def rg_crear(p, id_jugador, buyer_ref):
         time.sleep(2)
     return ultimo
 
-def rg_activo_para(es_admin):
-    return bool(es_admin or not RG_SOLO_ADMIN)
+def rg_activo_para(usuario, es_admin):
+    if es_admin:
+        return True
+    return not RG_SOLO_ADMIN and ve_mayoristas(usuario, es_admin)
 
 def webhook_rg(chat_id, texto, sesion, paso, usuario, es_admin):
     """Devuelve la respuesta si el mensaje es de TCG RG, o None para seguir con los demas."""
-    activo = rg_activo_para(es_admin)
     partes = texto.split()
     cmd = partes[0] if partes else ""
-    if not activo or not (cmd in RG_CMD + RG_SALDO + RG_ESTADO + RG_CATALOGO or paso.startswith("rg_")):
+    if not (cmd in RG_CMD + RG_SALDO + RG_ESTADO + RG_CATALOGO or paso.startswith("rg_")):
         return None
+    if not rg_activo_para(usuario, es_admin):
+        return no_disponible(chat_id, usuario, es_admin)
     if not RG_API_KEY:
         enviar(chat_id, "TCG RG no esta configurado (falta RG_API_KEY en Render).")
         sesiones[chat_id]["paso"] = "menu"
@@ -1593,13 +1786,17 @@ def rg_mostrar_catalogo(chat_id):
         lineas.append(f"- {it.get('name')} | ${it.get('price')} | {stock} | {it.get('product_key')}")
     if not vivos:
         lineas.append("(catalogo vivo no disponible; se listan las claves de respaldo)")
-    lineas.append("\nPaquetes del bot:")
+    lineas.append("\nPaquetes del bot (costo -> venta = ganancia):")
     for n in RG_PAQUETES:
         it = mapa.get(n)
         if it and (it.get("name") or it.get("product_key")):
             lineas.append(f"{n}: {it.get('name') or it.get('product_key')}")
         else:
             lineas.append(f"{n}: {RG_KEYS[n]} (respaldo)")
+        costo = (it or {}).get("price")
+        if costo in (None, ""):
+            costo = RG_COSTOS[n]
+        lineas.append("   " + linea_ganancia(costo, precio_venta(PRECIOS_RG, n)))
     enviar(chat_id, "\n".join(lineas)[:4000])
     return {"status": "ok"}
 
@@ -2022,7 +2219,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v10", 200
+    return "Bot activo v11", 200
 
 iniciar_vigilante()
 
