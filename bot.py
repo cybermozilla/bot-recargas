@@ -284,25 +284,37 @@ def avisar_paquete_bloqueado(proveedor, n, costo, precio):
                   f"(${costo}) es igual o mayor que tu precio de venta (${precio:.2f}). Sube el precio en "
                   f"PRECIOS_{'CO' if 'CO' in proveedor else 'RG'} (app.py) si quieres seguir vendiendolo.")
 
-def sb_guardar_recarga(usuario, producto, monto, id_jugador, pedido_id):
+_aviso_costo = {"enviado": False}
+
+def sb_guardar_recarga(usuario, producto, monto, id_jugador, pedido_id, costo=None):
+    """costo (opcional) = lo que cobra el mayorista; columna recargas.costo. Si la columna no existe se guarda sin ella."""
     from datetime import datetime, timezone, timedelta
 
     # Calculamos la hora exacta en UTC-5
     zona = timezone(timedelta(hours=-5))
     ahora_local = datetime.now(zona).strftime("%Y-%m-%dT%H:%M:%S")
 
-    requests.post(
-        f"{SUPABASE_URL}/rest/v1/recargas",
-        headers=HEADERS_SB,
-        json={
-            "usuario": usuario,
-            "producto": producto,
-            "monto": monto,
-            "id_jugador": id_jugador,
-            "pedido_id": pedido_id,
-            "fecha": ahora_local  # Forzamos la hora local aquí
-        }
-    )
+    fila = {
+        "usuario": usuario,
+        "producto": producto,
+        "monto": monto,
+        "id_jugador": id_jugador,
+        "pedido_id": pedido_id,
+        "fecha": ahora_local  # Forzamos la hora local aquí
+    }
+    if costo is not None:
+        fila["costo"] = float(Decimal(str(costo)))
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/recargas", headers=HEADERS_SB, json=fila)
+    try:
+        falta = "costo" in fila and r is not None and r.status_code >= 400 and "costo" in str(getattr(r, "text", "") or r.json()).lower()
+    except Exception:
+        falta = False
+    if falta:
+        if not _aviso_costo["enviado"]:
+            _aviso_costo["enviado"] = True
+            print("[RECARGAS] falta la columna recargas.costo (opcional); se guarda sin costo", flush=True)
+        fila.pop("costo")
+        requests.post(f"{SUPABASE_URL}/rest/v1/recargas", headers=HEADERS_SB, json=fila)
 
 def sb_get_recargas_hoy(usuario=None):
     from datetime import datetime, timezone, timedelta
@@ -489,8 +501,12 @@ def webhook():
                 return {"status": "ok"}
             msg = "Recargas de hoy:\n\n"
             total = 0
+            oculto = es_cliente(usuario, es_admin)
             for r in recargas:
-                msg += f"{r['producto']} | ${r['monto']} | ID: {r['id_jugador']} | Pedido #{r['pedido_id']}\n"
+                prod, ped = r['producto'], r['pedido_id']
+                if oculto:
+                    prod, ped = producto_cliente(prod), ref_cliente(ped)
+                msg += f"{prod} | ${r['monto']} | ID: {r['id_jugador']} | Pedido #{ped}\n"
                 total += float(r['monto'])
             msg += f"\nTotal: ${total:.2f}"
             enviar(chat_id, msg)
@@ -521,10 +537,20 @@ def webhook():
             return {"status": "ok"}
         msg = f"{titulo}\n\n"
         total = 0
+        costo_t, venta_c, n_c = Decimal("0"), Decimal("0"), 0
         for r in recargas:
-            msg += f"{r['usuario']} | {r['producto']} | ${r['monto']} | ID: {r['id_jugador']} | Pedido #{r['pedido_id']}\n"
+            extra = ""
+            if r.get("costo") not in (None, "") and float(r.get("monto") or 0) > 0:
+                c, v = Decimal(str(r["costo"])), Decimal(str(r["monto"]))
+                costo_t += c; venta_c += v; n_c += 1
+                extra = f" | costo ${c.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)} | gana ${(v - c).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+            msg += f"{r['usuario']} | {r['producto']} | ${r['monto']}{extra} | ID: {r['id_jugador']} | Pedido #{r['pedido_id']}\n"
             total += float(r['monto'])
         msg += f"\nTotal: ${total:.2f}"
+        if n_c:
+            msg += (f"\nCon costo registrado ({n_c}): venta ${venta_c.quantize(Decimal('0.01'))} - costo "
+                    f"${costo_t.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)} = ganancia "
+                    f"${(venta_c - costo_t).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}")
         enviar(chat_id, msg)
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
@@ -689,7 +715,7 @@ def webhook():
             id_jugador = sesion["id_jugador"]
             sesiones[chat_id]["paso"] = "procesando"
             with candado_usuario(usuario):
-                return confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador)
+                return confirmar_recargar(chat_id, usuario, es_admin, p, id_jugador)
         else:
             enviar(chat_id, "Recarga cancelada.")
         sesiones[chat_id]["paso"] = "menu"
@@ -739,8 +765,9 @@ def comando_perfil(chat_id, texto, es_admin):
         enviar(chat_id, "No se pudo cambiar el perfil. Intenta de nuevo.")
     return {"status": "ok"}
 
-def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador):
-    enviar(chat_id, "Procesando recarga...")
+def confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador, aviso=True):
+    if aviso:
+        enviar(chat_id, "Procesando recarga...")
     try:
         resp = requests.post(f"{URL_TIENDA}/comprar",
             headers={"X-API-Key": API_KEY_TIENDA},
@@ -888,13 +915,13 @@ def _c1_es_ff_region(it):
     reg = " ".join(str(it.get(k) or "") for k in ("region", "market", "name", "product_family_name")).upper()
     return C1_REGION in reg
 
-def c1_emparejar(items):
+def c1_emparejar(items, paquetes=None):
     """paquete -> item del catalogo. C1_IDS manda; si no, busca Free Fire de la region C1_REGION por cantidad (solo si es unico)."""
     por_id = {str(it.get("product_id")): it for it in (items or [])}
     fijos = _c1_ids_env()
     res = {}
     candidatos = [it for it in (items or []) if _c1_es_ff_region(it)]
-    for n in C1_PAQUETES:
+    for n in (paquetes or C1_PAQUETES):
         if n in fijos:
             res[n] = por_id.get(fijos[n]) or {"product_id": fijos[n]}
             continue
@@ -1305,7 +1332,7 @@ def _c1_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
 def c1_estado(chat_id, ref):
     ref = ref.lstrip("#").strip()
     try:
-        idem = c1_refs_cortos.get(ref) or (ref if ref.startswith(("c1-", "co-")) else None)
+        idem = c1_refs_cortos.get(ref) or (ref if ref.startswith(("c1-", "co-", "cl-")) else None)
         orden = c1_buscar_por_nota(idem) if idem else c1_consultar(ref)
         if orden and idem and orden.get("id"):
             orden = c1_consultar(orden["id"]) or orden
@@ -1323,7 +1350,7 @@ def c1_estado(chat_id, ref):
 def es_fila_c1(fila):
     t = str(fila.get("tipo") or "")
     ref = str(fila.get("client_ref") or "")
-    return t in ("c1", "co") or ref.startswith(("c1-", "co-"))
+    return t in ("c1", "co", "cli") or ref.startswith(("c1-", "co-", "cl-"))
 
 def _c1_toca_revisar(fila):
     """Docs: sondear cada 30 s los primeros 5 min y despues cada 5 min."""
@@ -1342,6 +1369,8 @@ def vigilar_fila_c1(fila):
         return _vencido_manual(fila, "TCG CO")
     if not _c1_toca_revisar(fila):
         return None
+    if es_fila_cli(fila):
+        return vigilar_fila_cli(fila)
     fid = fila["id"]
     if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
         return None
@@ -1401,6 +1430,337 @@ def vigilar_fila_c1(fila):
         if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
             _avisar_admin(
                 f"Revision manual TCG CO: pedido #{pedido} lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+                f"Usuario: {usuario} | {linea}\n"
+                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+        return "revision_manual"
+    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
+    return None
+
+
+# =====================================================================
+# ===== CLIENTES (perfil 'cliente') -> /recargar despachado por Central One =====
+# El cliente ve y paga EXACTAMENTE lo mismo que con TiendaGift (PRODUCTOS, precio oficial),
+# pero el pedido sale por Central One (mas barato). Nunca se le nombra al mayorista.
+# CLIENTE_PROVEEDOR=co (defecto) | tienda  -> 'tienda' vuelve todo a TiendaGift sin tocar codigo.
+# Locales y Admin: /recargar sigue por TiendaGift.
+# =====================================================================
+CLI_PREFIJO = "[CLI CO] "      # prefijo en recargas.producto (solo lo ve el Admin)
+CLI_TIPO = "cli"               # pendientes_tcg.tipo
+# id de producto TiendaGift -> diamantes en Central One. Lo que no esta aqui (tarjetas, pase) va por TiendaGift.
+# 220 (200+20) se usa solo si Central One tiene ese paquete en su catalogo (o en C1_IDS); si no, TiendaGift.
+CLI_PAQUETES = {1: 110, 127: 220, 2: 341, 3: 572, 4: 1166, 5: 2398, 6: 6160}
+# Errores 4xx de Central One: el pedido NO se creo -> seguro pasar a TiendaGift
+CLI_4XX_RESPALDO = ("insufficient_balance", "insufficient_stock", "rate_limited", "invalid_api_key",
+                    "insufficient_scope", "not_found", "invalid_request", "forbidden", "ip_not_allowed")
+
+def cliente_proveedor():
+    """Se lee en cada pedido (en Render, cambiar la variable reinicia el bot)."""
+    v = str(os.environ.get("CLIENTE_PROVEEDOR") or "co").strip().lower()
+    return "tienda" if v in ("tienda", "tiendagift", "tg", "0", "off", "no") else "co"
+
+def es_cliente(usuario, es_admin):
+    return not es_admin and perfil_usuario(usuario) == PERFIL_CLIENTE
+
+def ref_cliente(pedido):
+    """Numero de pedido para mostrar al cliente, sin el prefijo del mayorista."""
+    return re.sub(r"^CO-(ORD-)?", "", str(pedido if pedido is not None else ""), flags=re.I)
+
+def producto_cliente(producto):
+    """Nombre del producto para el cliente, sin el prefijo [..] del proveedor."""
+    return re.sub(r"^\[[^\]]*\]\s*", "", str(producto or ""))
+
+_NOMBRES_MAYORISTA = re.compile(r"central\s*one(\s*global)?|centraloneglobal|tcg\s*co\b|CO-ORD-", re.I)
+
+def _neutro(texto):
+    return _NOMBRES_MAYORISTA.sub("", str(texto or "")).strip()
+
+_avisos_cli = {}
+
+def _avisar_admin_cli(clave, texto, cada_seg=3600):
+    """Aviso al Admin como mucho una vez por hora por motivo (no llenar el chat)."""
+    ahora = time.time()
+    if ahora - _avisos_cli.get(clave, -1e9) < cada_seg:
+        return
+    _avisos_cli[clave] = ahora
+    _avisar_admin(texto)
+
+def cli_co_producto(p):
+    """(producto Central One listo para pedir, None) o (None, motivo) para despachar por TiendaGift."""
+    n = CLI_PAQUETES.get(p.get("id"))
+    if not n:
+        return None, "sin_equivalente"
+    it = c1_emparejar(c1_catalogo(), [n]).get(n)
+    if not it or not it.get("product_id"):
+        return None, "no_encontrado"
+    if it.get("in_stock") is False:
+        return None, "agotado"
+    costo = C1_COSTOS.get(n)
+    try:
+        if it.get("reseller_price") not in (None, ""):
+            costo = str(Decimal(str(it["reseller_price"])))
+    except Exception:
+        pass
+    if costo is None:
+        return None, "sin_costo"
+    precio = float(p["precio"])
+    if Decimal(str(costo)) >= Decimal(str(precio)):
+        clave = ("cli", n, str(costo))
+        if clave not in _avisos_perdida:
+            _avisos_perdida.add(clave)
+            _avisar_admin(f"⚠️ Clientes: {p['nombre']} se despacha por TiendaGift porque el costo en TCG CO "
+                          f"(${costo}) es igual o mayor que el precio oficial (${precio:.2f}).")
+        print(f"[CLI CO] {p['nombre']}: costo ${costo} >= ${precio:.2f}; va por TiendaGift", flush=True)
+        return None, "costo"
+    prod = {"paquete": n, "nombre": p["nombre"], "costo": costo, "precio": p["precio"], "tienda_id": p["id"],
+            "product_id": str(it["product_id"]), "requires_target": it.get("requires_target", True),
+            "target_schema": it.get("target_schema") or [], "target_fields": it.get("target_fields") or []}
+    if c1_target(prod, "0")[1]:
+        return None, "datos"
+    return prod, None
+
+def confirmar_recargar(chat_id, usuario, es_admin, p, id_jugador):
+    """/recargar confirmado: cliente -> Central One (si se puede); los demas -> TiendaGift."""
+    if not es_cliente(usuario, es_admin) or cliente_proveedor() != "co" or not C1_API_KEY:
+        return confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador)
+    try:
+        cp, motivo = cli_co_producto(p)
+    except Exception as e:
+        cp, motivo = None, f"error {e}"
+    if not cp:
+        print(f"[CLI CO] {p['nombre']} por TiendaGift ({motivo})", flush=True)
+        return confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador)
+    return confirmar_cliente_co(chat_id, usuario, es_admin, p, cp, id_jugador)
+
+_ERRORES_CONEXION = ("newconnectionerror", "failed to establish", "name or service not known", "nameresolution",
+                     "temporary failure in name resolution", "connection refused", "no route to host")
+
+def _solo_conexion(e):
+    """True si la peticion NUNCA llego a Central One (no se pudo abrir la conexion)."""
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(e, requests.exceptions.ConnectionError) and not isinstance(e, requests.exceptions.ReadTimeout):
+        return any(x in str(e).lower() for x in _ERRORES_CONEXION)
+    return False
+
+def cli_c1_crear(cp, payload, idem):
+    """Como c1_crear (misma Idempotency-Key, reintenta solo 5xx/sin respuesta).
+    Devuelve (status, resp, nunca_llego). nunca_llego=True solo si todos los intentos fallaron al conectar."""
+    linea = {"catalog_item_id": cp["product_id"], "quantity": 1}
+    if payload is not None:
+        linea["target_payload"] = payload
+    cuerpo = {"items": [linea], "note": idem}
+    ultimo, nunca_llego = (None, None), True
+    for intento in range(3):
+        try:
+            st, d = c1_post("/orders", cuerpo, idem=idem, timeout=30)
+            c1_log("cli-order-create", st, d)
+            ultimo, nunca_llego = (st, d), False
+            if st < 500:
+                return st, d, False
+        except Exception as e:
+            if not _solo_conexion(e):
+                nunca_llego = False
+            print(f"[CLI CO] order-create sin respuesta (intento {intento + 1}): {e}", flush=True)
+        time.sleep(2)
+    return ultimo[0], ultimo[1], nunca_llego
+
+def confirmar_cliente_co(chat_id, usuario, es_admin, p, cp, id_jugador):
+    enviar(chat_id, "Procesando recarga...")
+    precio = cp["precio"]
+
+    def a_tienda(motivo, aviso_admin=None):
+        print(f"[CLI CO] {p['nombre']} por TiendaGift ({motivo})", flush=True)
+        if aviso_admin:
+            _avisar_admin_cli(motivo, aviso_admin)
+        return confirmar_tienda(chat_id, usuario, es_admin, p, id_jugador, aviso=False)
+
+    u = sb_get_usuario(usuario)
+    if float(u["saldo"]) <= 0 or float(precio) > float(u["saldo"]):
+        enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+    payload, _ = c1_target(cp, id_jugador)
+    estado_id, nombre = c1_validar(cp, payload)
+    if estado_id == "invalid":
+        # Central One dice que el ID no existe: no gastamos un pedido alla; TiendaGift decide (cobra solo si sale)
+        return a_tienda("id_invalido_en_co")
+    try:
+        nuevo = sb_descontar_saldo(usuario, precio)
+    except Exception:
+        nuevo = None
+    if nuevo is None:
+        enviar(chat_id, "Saldo insuficiente o no se pudo cobrar. Recarga cancelada.")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    def devolver():
+        try:
+            sb_recargar_saldo(usuario, precio)
+            return True
+        except Exception as e:
+            print(f"[CLI CO] FALLO la devolucion a {usuario} ${precio}: {e}", flush=True)
+            _avisar_admin(f"Revisar: no se pudo devolver ${float(precio):.2f} a {usuario} (cliente, TCG CO).")
+            return False
+
+    idem = "cl-" + uuid.uuid4().hex
+    ref_corta = idem[3:11]
+    c1_refs_cortos[ref_corta] = idem
+    st, resp, nunca_llego = cli_c1_crear(cp, payload, idem)
+
+    if st is None and nunca_llego:
+        # Ni siquiera se pudo conectar: seguro que no hay pedido en Central One
+        if not devolver():
+            enviar(chat_id, "Error: no se pudo procesar la recarga. El admin la va a revisar.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        return a_tienda("co_sin_conexion", "⚠️ Clientes: TCG CO no responde (sin conexion). Los pedidos de clientes "
+                                           "se estan despachando por TiendaGift.")
+
+    if st is None or st >= 500:
+        # Puede haber entrado: el cobro se mantiene y el vigilante lo busca por la nota (= idempotency key)
+        sb_guardar_recarga(usuario, f"{CLI_PREFIJO}{p['nombre']} (sin confirmar)", precio, id_jugador, ref_corta, cp["costo"])
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, ref_corta, p, True, id_jugador, CLI_TIPO)
+        sesiones[chat_id]["paso"] = "menu"
+        _avisar_admin(f"Revisar cliente TCG CO: sin respuesta al crear el pedido (ref {ref_corta}, nota {idem}). "
+                      f"{usuario} | {p['nombre']} | ID: {id_jugador}. Cobro retenido; el vigilante lo sigue.")
+        enviar(chat_id, f"Tu recarga esta en verificacion. Ref: {ref_corta}\n"
+                        f"Tu saldo restante: ${_saldo_de(usuario)}" + ("\nTe aviso por aqui cuando se confirme." if vigilado else ""))
+        return {"status": "ok"}
+
+    orden = c1_pedido(resp)
+    if st not in (200, 201) or not orden.get("id"):
+        code, texto = c1_error(resp)
+        if code != "idempotency_key_reused" and 400 <= st < 500:
+            # Central One rechazo la solicitud: NO se creo pedido -> seguro pasar a TiendaGift
+            if not devolver():
+                enviar(chat_id, "Error: no se pudo procesar la recarga. El admin la va a revisar.")
+                sesiones[chat_id]["paso"] = "menu"
+                return {"status": "ok"}
+            aviso = None
+            if code in ("insufficient_balance", "invalid_api_key", "insufficient_scope", "forbidden", "ip_not_allowed") or st in (401, 403):
+                aviso = f"⚠️ Clientes: TCG CO rechazo el pedido ({code or st}: {texto}). Se despacha por TiendaGift mientras tanto."
+            return a_tienda(f"co_{code or st}", aviso)
+        devolver()
+        sesiones[chat_id]["paso"] = "menu"
+        enviar(chat_id, f"Error: no se pudo procesar la recarga.\nNo se cobro. Tu saldo restante: ${_saldo_de(usuario)}")
+        return {"status": "ok"}
+
+    oid = orden.get("id")
+    pedido = orden.get("reference_code") or oid
+    estado = c1_clasificar(orden)
+    intentos = 0
+    while estado in C1_PEND and intentos < 5:
+        time.sleep(3)
+        intentos += 1
+        try:
+            o2 = c1_consultar(oid)
+            if o2:
+                orden = o2
+                estado = c1_clasificar(o2) or estado
+                pedido = o2.get("reference_code") or pedido
+        except Exception:
+            pass
+
+    if estado in C1_FALLO:
+        devolver()
+        motivo = _neutro(c1_motivo(orden))
+        enviar(chat_id, f"Error: la recarga no se pudo completar.{(' ' + motivo) if motivo else ''}\n"
+                        f"No se cobro. Tu saldo restante: ${_saldo_de(usuario)}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    sb_guardar_recarga(usuario, f"{CLI_PREFIJO}{p['nombre']}" + (" (PARCIAL)" if estado in C1_PARCIAL else ""),
+                       precio, id_jugador, pedido, cp["costo"])
+    if estado in C1_EXITO:
+        enviar(chat_id,
+            f"Recarga exitosa!\n\n"
+            f"Jugador: {nombre if estado_id == 'valid' and nombre else id_jugador}\n"
+            f"{p['nombre']}\n"
+            f"Pedido #: {ref_cliente(pedido)}\n"
+            f"Tu saldo restante: ${_saldo_de(usuario)}\n"
+            f"Operador: {usuario}"
+        )
+    elif estado in C1_PARCIAL:
+        _cli_aviso_parcial(chat_id, usuario, p["nombre"], id_jugador, pedido, _saldo_de(usuario))
+    else:
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, pedido, p, True, id_jugador, CLI_TIPO)
+        enviar(chat_id,
+            f"Tu recarga esta en proceso.\n\n"
+            f"{p['nombre']} | ID: {id_jugador}\n"
+            f"Pedido #{ref_cliente(pedido)}\n"
+            f"Tu saldo restante: ${_saldo_de(usuario)}" + ("\n\nTe aviso por aqui cuando termine." if vigilado else ""))
+    sesiones[chat_id]["paso"] = "menu"
+    return {"status": "ok"}
+
+def _cli_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
+    enviar(chat_id,
+        f"Tu recarga #{ref_cliente(pedido)} se entrego en parte.\n\n"
+        f"{producto} | ID: {id_jugador}\n"
+        f"No se devolvio saldo; el admin lo va a revisar.\n"
+        f"Tu saldo: ${saldo}")
+    _avisar_admin(f"Revisar cliente TCG CO: pedido #{pedido} entregado en parte (partially_completed).\n"
+                  f"Usuario: {usuario} | {producto} | ID: {id_jugador}. No se devolvio saldo.")
+
+def es_fila_cli(fila):
+    return str(fila.get("tipo") or "") == CLI_TIPO or str(fila.get("client_ref") or "").startswith("cl-")
+
+def vigilar_fila_cli(fila):
+    """Vigilante de pedidos de clientes en Central One: mismas reglas que TCG CO, mensajes sin nombrar al mayorista."""
+    fid = fila["id"]
+    if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
+        return None
+    idem, ref = fila.get("client_ref"), fila.get("pedido_ref")
+    sin_ref = ref == str(idem or "")[3:11]
+    orden = None
+    try:
+        if not sin_ref:
+            orden = c1_consultar(ref)
+        if not orden:
+            o = c1_buscar_por_nota(idem)
+            orden = (c1_consultar(o["id"]) or o) if o and o.get("id") else None
+    except Exception:
+        orden = None
+    estado = c1_clasificar(orden) if orden else ""
+    pedido = (orden or {}).get("reference_code") or ref
+    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    monto = float(fila.get("monto") or 0)
+    linea = f"{fila['producto']} | ID: {fila.get('id_jugador')}"
+
+    if estado in C1_EXITO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "completado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{CLI_PREFIJO}{fila['producto']}", "pedido_id": pedido})
+            enviar(chat_id, f"Recarga exitosa!\n\n{fila['producto']}\nID: {fila.get('id_jugador')}\n"
+                            f"Pedido #: {ref_cliente(pedido)}\nTu saldo: ${_saldo_de(usuario)}")
+        return "completado"
+
+    if estado in C1_PARCIAL:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "parcial"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{CLI_PREFIJO}{fila['producto']} (PARCIAL)", "pedido_id": pedido})
+            _cli_aviso_parcial(chat_id, usuario, fila["producto"], fila.get("id_jugador"), pedido, _saldo_de(usuario))
+        return "parcial"
+
+    if estado in C1_FALLO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{CLI_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0, "pedido_id": pedido})
+            motivo = _neutro(c1_motivo(orden))
+            extra = f"\n{motivo}" if motivo else ""
+            if fila.get("cobrado"):
+                try:
+                    sb_recargar_saldo(usuario, monto)
+                    enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n\n{linea}\n"
+                                    f"Se te devolvieron ${monto:.2f}\nTu saldo: ${_saldo_de(usuario)}")
+                except Exception as e:
+                    print(f"[CLI CO WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
+                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (cliente, pedido TCG CO #{pedido}).")
+            else:
+                enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n{linea}\nNo se cobro saldo.")
+        return "reembolsado"
+
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if vencido:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+            _avisar_admin(
+                f"Revision manual cliente TCG CO: pedido #{pedido} (nota {idem}) lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
                 f"Usuario: {usuario} | {linea}\n"
                 f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
         return "revision_manual"
@@ -2219,7 +2579,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v11", 200
+    return "Bot activo v12", 200
 
 iniciar_vigilante()
 
