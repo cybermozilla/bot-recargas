@@ -372,6 +372,7 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
             f"/tcgcosaldo - Saldo TCG CO\n/tcgcoestado <pedido> - Estado de pedido TCG CO\n\n"
             f"TCG RG:\n/tcgrg - Recarga TCG RG Free Fire\n"
             f"/tcgrgsaldo - Saldo TCG RG\n/tcgrgestado <pedido> - Estado de pedido TCG RG\n\n"
+            f"Blood Strike:\n/bloodstrike - Recarga Blood Strike (/bs)\n/bscatalogo - Paquetes y ganancia\n\n"
             f"/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
     else:
         extra = ""
@@ -382,6 +383,8 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
                 extra += "\n/tcgco - Recarga TCG CO Free Fire\n/tcgcoestado <pedido> - Estado de pedido TCG CO"
             if not RG_SOLO_ADMIN:
                 extra += "\n/tcgrg - Recarga TCG RG Free Fire\n/tcgrgestado <pedido> - Estado de pedido TCG RG"
+            if not BS_SOLO_ADMIN:
+                extra += "\n/bloodstrike - Recarga Blood Strike"
         enviar(chat_id,
             f"Bienvenido {usuario}\nTu saldo: ${saldo}\n\n/recargar - Nueva recarga\n/saldo - Ver mi saldo\n"
             f"/reporte - Mis recargas de hoy{extra}\n\n/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
@@ -721,6 +724,9 @@ def webhook():
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
 
+    r = webhook_bs(chat_id, texto, sesion, paso, usuario, es_admin)
+    if r is not None:
+        return r
     r = webhook_c1(chat_id, texto, sesion, paso, usuario, es_admin)
     if r is not None:
         return r
@@ -815,7 +821,7 @@ C1_CACHE_SEG = 15 * 60
 
 # Precio de venta TCG CO: ver PRECIOS_CO arriba del archivo.
 # Costos de respaldo (USD, 4 decimales como los da Central One) si el catalogo no responde
-C1_COSTOS = {110: "0.6667", 341: "1.9953", 572: "3.3737", 1166: "6.2666", 2398: "12.4369", 6160: "31.6532"}
+C1_COSTOS = {110: "0.6254", 341: "1.8764", 572: "3.1727", 1166: "5.8933", 2398: "11.6960", 6160: "29.7380"}  # costos portal 2026-11-30
 C1_PAQUETES = [110, 341, 572, 1166, 2398, 6160]
 
 C1_PEND = ("CREATED", "CONFIRMED", "PROCESSING", "PENDING", "RESERVED")
@@ -964,7 +970,7 @@ def c1_productos_con_precio():
 
 _C1_CLAVES_ID = ("player_id", "playerid", "user_id", "userid", "uid", "id", "game_id", "gameid", "account_id", "id_jugador")
 
-def c1_target(p, id_jugador):
+def c1_target(p, id_jugador, region=None):
     """(target_payload, campos_que_faltan). Lee target_schema del producto; no inventa campos."""
     schema = list(p.get("target_schema") or [])
     if not schema:
@@ -982,9 +988,9 @@ def c1_target(p, id_jugador):
             if len(ops) == 1:
                 payload[key] = ops[0].get("value")
                 continue
-            region = [o for o in ops if C1_REGION in f"{o.get('value', '')} {o.get('label', '')}".upper()]
-            if len(region) == 1:
-                payload[key] = region[0].get("value")
+            region_ops = [o for o in ops if (region or C1_REGION) in f"{o.get('value', '')} {o.get('label', '')}".upper()]
+            if len(region_ops) == 1:
+                payload[key] = region_ops[0].get("value")
                 continue
             faltan.append(f.get("label") or key)
         elif _norm_clave(key) in [_norm_clave(k) for k in _C1_CLAVES_ID]:
@@ -1332,7 +1338,7 @@ def _c1_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
 def c1_estado(chat_id, ref):
     ref = ref.lstrip("#").strip()
     try:
-        idem = c1_refs_cortos.get(ref) or (ref if ref.startswith(("c1-", "co-", "cl-")) else None)
+        idem = c1_refs_cortos.get(ref) or (ref if ref.startswith(("c1-", "co-", "cl-", "bs-")) else None)
         orden = c1_buscar_por_nota(idem) if idem else c1_consultar(ref)
         if orden and idem and orden.get("id"):
             orden = c1_consultar(orden["id"]) or orden
@@ -1350,7 +1356,7 @@ def c1_estado(chat_id, ref):
 def es_fila_c1(fila):
     t = str(fila.get("tipo") or "")
     ref = str(fila.get("client_ref") or "")
-    return t in ("c1", "co", "cli") or ref.startswith(("c1-", "co-", "cl-"))
+    return t in ("c1", "co", "cli") or ref.startswith(("c1-", "co-", "cl-", "bs-"))
 
 def _c1_toca_revisar(fila):
     """Docs: sondear cada 30 s los primeros 5 min y despues cada 5 min."""
@@ -1761,6 +1767,515 @@ def vigilar_fila_cli(fila):
         if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
             _avisar_admin(
                 f"Revision manual cliente TCG CO: pedido #{pedido} (nota {idem}) lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+                f"Usuario: {usuario} | {linea}\n"
+                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+        return "revision_manual"
+    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
+    return None
+
+
+# =====================================================================
+# ===== BLOOD STRIKE (Central One, region GLOBAL, recarga directa con el ID del jugador) =====
+# Visible SOLO para locales y Admin (los clientes reciben "opcion no disponible"). Nunca se nombra al mayorista.
+# Orden de la lista: arriba "0.49 DEAL" + 7 packs de ORO (precios fijos); abajo los DEAL 0.99..9.99
+# (precio fijo = valor del DEAL redondeado, p.ej. 0.99 -> 1.00).
+# Env: C1_API_KEY (la misma de TCG CO), BS_IDS (JSON {"105": "<uuid>", "0.99": "<uuid>"}), BS_REGION, BS_SOLO_ADMIN=1.
+# =====================================================================
+BS_SOLO_ADMIN = os.environ.get("BS_SOLO_ADMIN", "0") == "1"   # 1 = solo Admin; defecto: locales + Admin
+BS_REGION = os.environ.get("BS_REGION", "GLOBAL").upper()
+BS_PREFIJO = "[BS] "
+BS_NOMBRE = "Blood Strike"
+BS_TIPO = "bs"                       # pendientes_tcg.tipo
+BS_CMD = ("/bloodstrike", "/bs")
+BS_CATALOGO = ("/bscatalogo",)
+BS_DEAL_MARKUP = Decimal("1.15")
+
+# Precios de venta FIJOS (USD) - EDITA AQUI
+BS_PRECIOS_FIJOS = {   # clave = paquete
+    "0.49": "0.50",    # 0.49 DEAL (va arriba, junto al oro)
+    "105": "0.85", "320": "2.60", "540": "4.30", "645": "5.15", "1100": "8.60", "2260": "17.20", "5800": "43.00",
+    # DEAL: valor redondeado (0.99 -> 1.00)
+    "0.99": "1.00", "1.99": "2.00", "2.99": "3.00", "3.99": "4.00", "4.99": "5.00",
+    "5.99": "6.00", "6.99": "7.00", "7.99": "8.00", "8.99": "9.00", "9.99": "10.00",
+}
+BS_ARRIBA = ["0.49", "105", "320", "540", "645", "1100", "2260", "5800"]   # 0.49 DEAL primero, luego el oro
+BS_DEALS = ["0.99", "1.99", "2.99", "3.99", "4.99", "5.99", "6.99", "7.99", "8.99", "9.99"]   # costo x 1.15
+# Costos de respaldo (4 decimales) si el catalogo no responde - portal 2026-12-09
+BS_COSTOS = {
+    "105": "0.7149", "320": "2.1417", "540": "3.5686", "645": "4.2977", "1100": "7.1373", "2260": "14.2772", "5800": "35.6889",
+    "0.49": "0.3915", "0.99": "0.7626", "1.99": "1.5453", "2.99": "2.3281", "3.99": "3.1108", "4.99": "3.9047",
+    "5.99": "4.6258", "6.99": "5.3985", "7.99": "6.1913", "8.99": "7.0256", "9.99": "7.7982",
+}
+BS_EXCLUIR = re.compile(r"\b(lucky|chest|skin|pase|pass|passes|membresia|membership|member|mensual|semanal|weekly|monthly|"
+                        r"card|tarjeta|pin|voucher|bc)\b", re.I)
+
+def bs_es_deal(clave):
+    return "." in clave
+
+def bs_nombre_corto(clave):
+    return f"{clave} DEAL" if bs_es_deal(clave) else f"{clave} Oro"
+
+def bs_precio_deal(costo):
+    return float((Decimal(str(costo)) * BS_DEAL_MARKUP).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+def bs_precio(clave, costo):
+    """Precio de venta: fijo (oro y 0.49 DEAL) o costo x 1.15 (resto de DEAL)."""
+    if clave in BS_PRECIOS_FIJOS:
+        return precio_venta(BS_PRECIOS_FIJOS, clave)
+    return bs_precio_deal(costo)
+
+def _bs_ids_env():
+    try:
+        d = json.loads(os.environ.get("BS_IDS") or "{}")
+        return {str(k).strip(): str(v) for k, v in d.items() if v}
+    except Exception:
+        print("[BS] BS_IDS no es un JSON valido; se ignora", flush=True)
+        return {}
+
+def _bs_numeros(nombre):
+    t = re.sub(r"(?<=\d),(?=\d{3})", "", str(nombre))
+    return [int(x) for x in re.findall(r"(?<![\d.])\d+(?![\d.])", t)]
+
+def _bs_decimales(nombre):
+    return [Decimal(x) for x in re.findall(r"\d+\.\d+", str(nombre))]
+
+def _bs_es_item(it):
+    fam = " ".join(str(it.get(k) or "") for k in ("name", "product_family_name", "product_family_id", "sku")).lower()
+    if "bloodstrike" not in re.sub(r"[\s\-_]", "", fam):
+        return False
+    if not it.get("requires_target"):
+        return False
+    if BS_EXCLUIR.search(str(it.get("name") or "")):
+        return False
+    reg = " ".join(str(it.get(k) or "") for k in ("region", "market")).upper().strip()
+    if reg and BS_REGION not in reg:
+        return False
+    return True
+
+def bs_emparejar(items, claves=None):
+    """clave -> item del catalogo. BS_IDS manda; si no, busca por nombre (solo si el candidato es unico)."""
+    por_id = {str(it.get("product_id")): it for it in (items or [])}
+    fijos = _bs_ids_env()
+    candidatos = [it for it in (items or []) if _bs_es_item(it)]
+    res = {}
+    for clave in (claves or (BS_ARRIBA + BS_DEALS)):
+        if clave in fijos:
+            res[clave] = por_id.get(fijos[clave]) or {"product_id": fijos[clave]}
+            continue
+        hits = []
+        if bs_es_deal(clave):
+            for it in candidatos:
+                nom = str(it.get("name") or "")
+                if re.search(r"\bdeal\b", nom, re.I) and Decimal(clave) in _bs_decimales(nom):
+                    hits.append(it)
+        else:
+            n = int(clave)
+            for it in candidatos:
+                nom = str(it.get("name") or "")
+                if re.search(r"\bdeal\b", nom, re.I):
+                    continue
+                nums = _bs_numeros(nom)
+                if n in nums:
+                    hits.append(it)
+            if len(hits) > 1:
+                hits = [it for it in hits if (_bs_numeros(it.get("name"))[:1] == [n])]
+        if len(hits) == 1:
+            res[clave] = hits[0]
+        elif len(hits) > 1:
+            print(f"[BS] paquete {clave}: {len(hits)} productos posibles, fija BS_IDS", flush=True)
+    return res
+
+def _bs_costo(clave, it):
+    costo = BS_COSTOS[clave]
+    try:
+        if it and it.get("reseller_price") not in (None, ""):
+            costo = str(Decimal(str(it["reseller_price"])))
+    except Exception:
+        pass
+    return costo
+
+def avisar_bs_bloqueado(clave, costo, precio):
+    k = ("BS", clave, str(costo))
+    print(f"[BS] {bs_nombre_corto(clave)} BLOQUEADO: costo ${costo} >= venta ${precio:.2f}", flush=True)
+    if k in _avisos_perdida:
+        return
+    _avisos_perdida.add(k)
+    _avisar_admin(f"⚠️ {BS_NOMBRE}: el paquete {bs_nombre_corto(clave)} quedo BLOQUEADO porque el costo del mayorista "
+                  f"(${costo}) es igual o mayor que tu precio de venta (${precio:.2f}). Sube el precio en "
+                  f"BS_PRECIOS_FIJOS (app.py) si quieres seguir vendiendolo.")
+
+def bs_productos_con_precio():
+    """Paquetes comprables ahora, en orden: 0.49 DEAL + oro (seccion 'oro'), luego DEAL 0.99..9.99 (seccion 'deal')."""
+    mapa = bs_emparejar(c1_catalogo())
+    productos = []
+    for clave in BS_ARRIBA + BS_DEALS:
+        it = mapa.get(clave)
+        if not it or not it.get("product_id"):
+            continue
+        if it.get("in_stock") is False:
+            continue
+        costo = _bs_costo(clave, it)
+        precio = bs_precio(clave, costo)
+        if Decimal(str(costo)) >= Decimal(str(precio)):
+            avisar_bs_bloqueado(clave, costo, precio)
+            continue
+        productos.append({
+            "clave": clave, "seccion": "deal" if clave in BS_DEALS else "oro",
+            "corto": bs_nombre_corto(clave), "nombre": f"{BS_NOMBRE} {bs_nombre_corto(clave)}",
+            "costo": costo, "precio": precio, "product_id": str(it["product_id"]),
+            "requires_target": it.get("requires_target", True),
+            "target_schema": it.get("target_schema") or [], "target_fields": it.get("target_fields") or [],
+        })
+    return productos
+
+def bs_etiqueta(p):
+    return f"{p['corto']} ${p['precio']:.2f}"
+
+def bs_teclado(productos):
+    """Teclado: primero la seccion de arriba (0.49 DEAL + oro), fila nueva para los DEAL, y Menu."""
+    filas = []
+    for sec in ("oro", "deal"):
+        fila = []
+        for p in [x for x in productos if x["seccion"] == sec]:
+            fila.append({"text": bs_etiqueta(p)})
+            if len(fila) == 2:
+                filas.append(fila); fila = []
+        if fila:
+            filas.append(fila)
+    filas.append([{"text": MENU_BTN}])
+    return {"keyboard": filas, "resize_keyboard": True, "one_time_keyboard": True}
+
+def bs_texto_lista(productos):
+    txt = f"{BS_NOMBRE}\nElige el monto:\n"
+    oro = [p for p in productos if p["seccion"] == "oro"]
+    deal = [p for p in productos if p["seccion"] == "deal"]
+    if oro:
+        txt += "\nORO\n" + "\n".join(f"• {bs_etiqueta(p)}" for p in oro) + "\n"
+    if deal:
+        txt += "\nDEAL\n" + "\n".join(f"• {bs_etiqueta(p)}" for p in deal) + "\n"
+    return txt
+
+def bs_activo_para(usuario, es_admin):
+    """Admin siempre; locales (no clientes) salvo BS_SOLO_ADMIN=1."""
+    if es_admin:
+        return True
+    return not BS_SOLO_ADMIN and perfil_usuario(usuario) == PERFIL_LOCAL
+
+def ref_bs(pedido, es_admin=False):
+    return str(pedido if pedido is not None else "") if es_admin else ref_cliente(pedido)
+
+def bs_error_texto(code, es_admin, resp):
+    if code == "insufficient_stock":
+        txt = "Sin stock por ahora, intenta mas tarde."
+    else:
+        txt = "No se pudo procesar la recarga."
+    if es_admin:
+        txt += f" (detalle: {c1_error(resp)[1]})"
+    return txt
+
+def webhook_bs(chat_id, texto, sesion, paso, usuario, es_admin):
+    """Devuelve la respuesta si el mensaje es de Blood Strike, o None para seguir con los demas."""
+    partes = texto.split()
+    cmd = partes[0] if partes else ""
+    if not (cmd in BS_CMD + BS_CATALOGO or paso.startswith("bs_")):
+        return None
+    if not bs_activo_para(usuario, es_admin):
+        return no_disponible(chat_id, usuario, es_admin)
+    if not C1_API_KEY:
+        enviar(chat_id, f"{BS_NOMBRE} no esta disponible por ahora." + (" (falta C1_API_KEY en Render)" if es_admin else ""))
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    if cmd in BS_CMD:
+        productos = bs_productos_con_precio()
+        if not productos:
+            enviar(chat_id, f"{BS_NOMBRE} no esta disponible por ahora." + (" Revisa con /bscatalogo o fija BS_IDS en Render." if es_admin else ""))
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        sesiones[chat_id]["bs_productos"] = productos
+        sesiones[chat_id]["paso"] = "bs_elegir"
+        enviar(chat_id, bs_texto_lista(productos), bs_teclado(productos))
+        return {"status": "ok"}
+
+    if cmd in BS_CATALOGO:
+        if not es_admin:
+            return no_disponible(chat_id, usuario, es_admin)
+        return bs_mostrar_catalogo(chat_id)
+
+    if paso == "bs_elegir":
+        productos = sesion.get("bs_productos", [])
+        producto = next((p for p in productos if bs_etiqueta(p) == texto), None)
+        if not producto:
+            enviar(chat_id, "Elige una opcion valida.", bs_teclado(productos))
+            return {"status": "ok"}
+        if cobra_saldo(usuario, es_admin):
+            u = sb_get_usuario(usuario)
+            if float(u["saldo"]) <= 0 or producto["precio"] > float(u["saldo"]):
+                enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+                sesiones[chat_id]["paso"] = "menu"
+                return {"status": "ok"}
+        _, faltan = c1_target(producto, "0", BS_REGION)
+        if faltan:
+            enviar(chat_id, f"Este paquete pide datos que el bot no maneja ({', '.join(map(str, faltan))}). Avisa al admin.")
+            if es_admin is False:
+                _avisar_admin_cli("bs_datos", f"⚠️ {BS_NOMBRE}: {producto['corto']} pide datos extra en el catalogo: {', '.join(map(str, faltan))}.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        sesiones[chat_id]["bs_producto"] = producto
+        sesiones[chat_id]["paso"] = "bs_pedir_id"
+        enviar(chat_id, f"{(BS_PREFIJO if es_admin else '')}{BS_NOMBRE} {bs_etiqueta(producto)}\n\nEscribe el ID del jugador en Blood Strike:", teclado_menu())
+        return {"status": "ok"}
+
+    if paso == "bs_pedir_id":
+        p = sesion["bs_producto"]
+        payload, _ = c1_target(p, texto, BS_REGION)
+        estado_id, nombre = c1_validar(p, payload)
+        if estado_id == "valid" and nombre:
+            linea = f"Jugador (verificar): {nombre}"
+        elif estado_id == "invalid":
+            linea = "⚠️ Este ID parece NO existir. Si confirmas, la recarga fallara y se te devuelve el saldo."
+        else:
+            linea = "Nombre: no disponible"
+        sesiones[chat_id]["bs_id_jugador"] = texto
+        sesiones[chat_id]["bs_nombre"] = nombre if estado_id == "valid" else None
+        sesiones[chat_id]["paso"] = "bs_confirmar"
+        enviar(chat_id,
+            f"Confirma la recarga {BS_NOMBRE}:\n\n"
+            f"ID: {texto}\n"
+            f"{linea}\n"
+            f"{p['corto']}\n"
+            f"${p['precio']:.2f}\n\n"
+            f"Confirmas?",
+            botones(["Confirmar", "Cancelar"])
+        )
+        return {"status": "ok"}
+
+    if paso == "bs_confirmar":
+        if texto != "Confirmar":
+            sesiones[chat_id]["paso"] = "menu"
+            enviar(chat_id, "Recarga cancelada.")
+            return {"status": "ok"}
+        sesiones[chat_id]["paso"] = "procesando"
+        with candado_usuario(usuario):
+            return confirmar_bs(chat_id, usuario, es_admin, sesion)
+
+    return None
+
+def bs_mostrar_catalogo(chat_id):
+    items = c1_catalogo(forzar=True)
+    if items is None:
+        enviar(chat_id, f"No se pudo leer el catalogo ({BS_NOMBRE}).")
+        return {"status": "ok"}
+    bs = [it for it in items if "bloodstrike" in re.sub(r"[\s\-_]", "", " ".join(
+        str(it.get(k) or "") for k in ("name", "product_family_name", "sku")).lower())]
+    lineas = [f"{BS_NOMBRE} en el catalogo ({len(bs)}):"]
+    for it in bs[:30]:
+        lineas.append(f"- {it.get('name')} | {it.get('region') or it.get('market')} | ${it.get('reseller_price')} | "
+                      f"{'stock' if it.get('in_stock') else 'agotado'} | target {it.get('target_fields') or '-'}")
+    if len(bs) > 30:
+        lineas.append(f"... y {len(bs) - 30} mas")
+    enviar(chat_id, "\n".join(lineas)[:4000])
+    mapa = bs_emparejar(items)
+    lineas = ["Paquetes del bot (costo -> venta = ganancia):"]
+    for clave in BS_ARRIBA + BS_DEALS:
+        it = mapa.get(clave)
+        if not it:
+            lineas.append(f"{bs_nombre_corto(clave)}: NO ENCONTRADO")
+            continue
+        costo = _bs_costo(clave, it)
+        extra = ""
+        if it.get("in_stock") is False:
+            extra = " AGOTADO (oculto)"
+        _, faltan = c1_target(dict(it, target_schema=it.get("target_schema") or [], target_fields=it.get("target_fields") or []), "0", BS_REGION)
+        if faltan:
+            extra += f" ⚠️ pide: {', '.join(map(str, faltan))}"
+        tipo = "fijo" if clave in BS_PRECIOS_FIJOS else "costo x1.15"
+        lineas.append(f"{bs_nombre_corto(clave)}: {it.get('name', it.get('product_id'))}\n   "
+                      + linea_ganancia(costo, bs_precio(clave, costo)) + f" [{tipo}]{extra}")
+    enviar(chat_id, "\n".join(lineas)[:4000])
+    return {"status": "ok"}
+
+def confirmar_bs(chat_id, usuario, es_admin, sesion):
+    p = sesion["bs_producto"]
+    id_jugador = sesion["bs_id_jugador"]
+    cobra = cobra_saldo(usuario, es_admin)
+    if cobra:
+        u = sb_get_usuario(usuario)
+        if float(u["saldo"]) <= 0 or p["precio"] > float(u["saldo"]):
+            enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        try:
+            nuevo = sb_descontar_saldo(usuario, p["precio"])
+        except Exception:
+            nuevo = None
+        if nuevo is None:
+            enviar(chat_id, "Saldo insuficiente o no se pudo cobrar. Recarga cancelada.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+
+    def devolver():
+        if cobra:
+            try:
+                sb_recargar_saldo(usuario, p["precio"])
+            except Exception as e:
+                print(f"[BS] FALLO la devolucion a {usuario} ${p['precio']}: {e}", flush=True)
+                _avisar_admin(f"Revisar: no se pudo devolver ${p['precio']:.2f} a {usuario} ({BS_NOMBRE}).")
+
+    def saldo_restante():
+        return _saldo_de(usuario) if cobra else "-"
+
+    prod_reg = {"nombre": p["nombre"], "precio": p["precio"]}   # lo que ve el vigilante
+    idem = "bs-" + uuid.uuid4().hex
+    ref_corta = idem[3:11]
+    c1_refs_cortos[ref_corta] = idem
+    payload, _ = c1_target(p, id_jugador, BS_REGION)
+    enviar(chat_id, f"Procesando recarga {BS_NOMBRE}...")
+    st, resp = c1_crear(p, payload, idem)
+
+    if st is None or st >= 500:
+        # No sabemos si entro: el cobro se mantiene y el vigilante lo busca por la nota (= idempotency key)
+        sb_guardar_recarga(usuario, f"{BS_PREFIJO}{p['nombre']} (sin confirmar)", p["precio"], id_jugador, ref_corta, p["costo"])
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, ref_corta, prod_reg, cobra, id_jugador, BS_TIPO)
+        sesiones[chat_id]["paso"] = "menu"
+        _avisar_admin(f"Revisar {BS_NOMBRE}: sin respuesta al crear el pedido (ref {ref_corta}, nota {idem}). "
+                      f"{usuario} | {p['nombre']} | ID: {id_jugador}. Cobro retenido; el vigilante lo sigue.")
+        enviar(chat_id, f"Tu recarga esta en verificacion. Ref: {ref_corta}\nTu saldo restante: ${saldo_restante()}"
+                        + ("\nTe aviso por aqui cuando se confirme." if vigilado else ""))
+        return {"status": "ok"}
+
+    orden = c1_pedido(resp)
+    if st not in (200, 201) or not orden.get("id"):
+        devolver()
+        code = c1_error(resp)[0]
+        if code in ("insufficient_balance", "invalid_api_key", "insufficient_scope", "forbidden", "ip_not_allowed") or st in (401, 403):
+            _avisar_admin_cli(f"bs_{code or st}", f"⚠️ {BS_NOMBRE}: Central One rechazo el pedido ({code or st}: {c1_error(resp)[1]}).")
+        sesiones[chat_id]["paso"] = "menu"
+        enviar(chat_id, f"Error: {bs_error_texto(code, es_admin, resp)}\nNo se cobro. Tu saldo restante: ${saldo_restante()}")
+        return {"status": "ok"}
+
+    oid = orden.get("id")
+    pedido = orden.get("reference_code") or oid
+    estado = c1_clasificar(orden)
+    intentos = 0
+    while estado in C1_PEND and intentos < 5:
+        time.sleep(3)
+        intentos += 1
+        try:
+            o2 = c1_consultar(oid)
+            if o2:
+                orden = o2
+                estado = c1_clasificar(o2) or estado
+                pedido = o2.get("reference_code") or pedido
+        except Exception:
+            pass
+
+    if estado in C1_FALLO:
+        devolver()
+        motivo = _neutro(c1_motivo(orden))
+        enviar(chat_id, f"Error: la recarga {BS_NOMBRE} no se pudo completar.{(' ' + motivo) if motivo else ''}\n"
+                        f"No se cobro. Tu saldo restante: ${saldo_restante()}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    sb_guardar_recarga(usuario, f"{BS_PREFIJO}{p['nombre']}" + (" (PARCIAL)" if estado in C1_PARCIAL else ""),
+                       p["precio"], id_jugador, pedido, p["costo"])
+    if estado in C1_EXITO:
+        enviar(chat_id,
+            f"Recarga {BS_NOMBRE} exitosa!\n\n"
+            f"Jugador: {sesion.get('bs_nombre') or id_jugador}\n"
+            f"{p['corto']}\n"
+            f"Pedido #: {ref_bs(pedido, es_admin)}\n"
+            f"Tu saldo restante: ${saldo_restante()}\n"
+            f"Operador: {usuario}"
+        )
+    elif estado in C1_PARCIAL:
+        _bs_aviso_parcial(chat_id, usuario, p["nombre"], id_jugador, pedido, saldo_restante())
+    else:
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, pedido, prod_reg, cobra, id_jugador, BS_TIPO)
+        enviar(chat_id,
+            f"Tu recarga {BS_NOMBRE} esta en proceso.\n\n"
+            f"{p['corto']} | ID: {id_jugador}\n"
+            f"Pedido #{ref_bs(pedido, es_admin)}\n"
+            f"Tu saldo restante: ${saldo_restante()}" + ("\n\nTe aviso por aqui cuando termine." if vigilado else ""))
+    sesiones[chat_id]["paso"] = "menu"
+    return {"status": "ok"}
+
+def _bs_aviso_parcial(chat_id, usuario, producto, id_jugador, pedido, saldo):
+    enviar(chat_id,
+        f"Tu recarga #{ref_cliente(pedido)} se entrego en parte.\n\n"
+        f"{producto} | ID: {id_jugador}\n"
+        f"No se devolvio saldo; el admin lo va a revisar.\n"
+        f"Tu saldo: ${saldo}")
+    _avisar_admin(f"Revisar {BS_NOMBRE}: pedido #{pedido} entregado en parte (partially_completed).\n"
+                  f"Usuario: {usuario} | {producto} | ID: {id_jugador}. No se devolvio saldo.")
+
+def es_fila_bs(fila):
+    return str(fila.get("tipo") or "") == BS_TIPO or str(fila.get("client_ref") or "").startswith("bs-")
+
+def vigilar_fila_bs(fila):
+    """Vigilante de pedidos Blood Strike: mismas reglas que TCG CO, mensajes sin nombrar al mayorista."""
+    if not C1_API_KEY:
+        return _vencido_manual(fila, BS_NOMBRE)
+    if not _c1_toca_revisar(fila):
+        return None
+    fid = fila["id"]
+    if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
+        return None
+    idem, ref = fila.get("client_ref"), fila.get("pedido_ref")
+    sin_ref = ref == str(idem or "")[3:11]
+    orden = None
+    try:
+        if not sin_ref:
+            orden = c1_consultar(ref)
+        if not orden:
+            o = c1_buscar_por_nota(idem)
+            orden = (c1_consultar(o["id"]) or o) if o and o.get("id") else None
+    except Exception:
+        orden = None
+    estado = c1_clasificar(orden) if orden else ""
+    pedido = (orden or {}).get("reference_code") or ref
+    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    monto = float(fila.get("monto") or 0)
+    linea = f"{fila['producto']} | ID: {fila.get('id_jugador')}"
+
+    if estado in C1_EXITO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "completado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{BS_PREFIJO}{fila['producto']}", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            enviar(chat_id, f"Recarga exitosa!\n\n{fila['producto']}\nID: {fila.get('id_jugador')}\n"
+                            f"Pedido #: {ref_cliente(pedido)}\nTu saldo: ${saldo}")
+        return "completado"
+
+    if estado in C1_PARCIAL:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "parcial"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{BS_PREFIJO}{fila['producto']} (PARCIAL)", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            _bs_aviso_parcial(chat_id, usuario, fila["producto"], fila.get("id_jugador"), pedido, saldo)
+        return "parcial"
+
+    if estado in C1_FALLO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{BS_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0, "pedido_id": pedido})
+            motivo = _neutro(c1_motivo(orden))
+            extra = f"\n{motivo}" if motivo else ""
+            if fila.get("cobrado"):
+                try:
+                    sb_recargar_saldo(usuario, monto)
+                    enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n\n{linea}\n"
+                                    f"Se te devolvieron ${monto:.2f}\nTu saldo: ${_saldo_de(usuario)}")
+                except Exception as e:
+                    print(f"[BS WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
+                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (pedido {BS_NOMBRE} #{pedido}).")
+            else:
+                enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n{linea}\nNo se cobro saldo.")
+        return "reembolsado"
+
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if vencido:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+            _avisar_admin(
+                f"Revision manual {BS_NOMBRE}: pedido #{pedido} (nota {idem}) lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
                 f"Usuario: {usuario} | {linea}\n"
                 f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
         return "revision_manual"
@@ -2502,6 +3017,8 @@ def _saldo_de(usuario):
 
 def vigilar_fila(fila):
     """Revisa un pendiente. Devuelve el estado final aplicado o None si sigue pendiente."""
+    if es_fila_bs(fila):
+        return vigilar_fila_bs(fila)
     if es_fila_c1(fila):
         return vigilar_fila_c1(fila)
     if es_fila_rg(fila):
@@ -2579,7 +3096,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v12", 200
+    return "Bot activo v13", 200
 
 iniciar_vigilante()
 
