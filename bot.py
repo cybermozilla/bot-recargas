@@ -1214,7 +1214,7 @@ def c1_mostrar_catalogo(chat_id):
             lineas.append(f"{n}: NO ENCONTRADO")
             continue
         costo = it.get("reseller_price") if it.get("reseller_price") not in (None, "") else C1_COSTOS[n]
-        lineas.append(f"{n}: {it.get('name', it.get('product_id'))}\n   " + linea_ganancia(costo, precio_venta(PRECIOS_CO, n)))
+        lineas.append(f"{n}: {it.get('name', it.get('product_id'))} | {it.get('region') or it.get('market') or 'sin region'}\n   " + linea_ganancia(costo, precio_venta(PRECIOS_CO, n)))
     enviar(chat_id, "\n".join(lineas)[:4000])
     return {"status": "ok"}
 
@@ -1807,7 +1807,7 @@ BS_COSTOS = {
     "5.99": "4.6258", "6.99": "5.3985", "7.99": "6.1913", "8.99": "7.0256", "9.99": "7.7982",
 }
 BS_EXCLUIR = re.compile(r"\b(lucky|chest|skin|pase|pass|passes|membresia|membership|member|mensual|semanal|weekly|monthly|"
-                        r"card|tarjeta|pin|voucher|bc)\b", re.I)
+                        r"card|tarjeta|pin|voucher)\b", re.I)
 
 def bs_es_deal(clave):
     return "." in clave
@@ -1848,8 +1848,12 @@ def _bs_es_item(it):
     if BS_EXCLUIR.search(str(it.get("name") or "")):
         return False
     reg = " ".join(str(it.get(k) or "") for k in ("region", "market")).upper().strip()
-    if reg and BS_REGION not in reg:
+    if reg and BS_REGION not in reg.split():
         return False
+    # nombre con region entre parentesis, p.ej. "Blood Strike (MENA)": solo vale si es la region elegida
+    for m in re.findall(r"\(([^)]*)\)", str(it.get("name") or "")):
+        if BS_REGION not in m.upper():
+            return False
     return True
 
 def bs_emparejar(items, claves=None):
@@ -2090,7 +2094,7 @@ def bs_mostrar_catalogo(chat_id):
         if faltan:
             extra += f" ⚠️ pide: {', '.join(map(str, faltan))}"
         tipo = "fijo" if clave in BS_PRECIOS_FIJOS else "costo x1.15"
-        lineas.append(f"{bs_nombre_corto(clave)}: {it.get('name', it.get('product_id'))}\n   "
+        lineas.append(f"{bs_nombre_corto(clave)}: {it.get('name', it.get('product_id'))} | {it.get('region') or it.get('market') or 'sin region'}\n   "
                       + linea_ganancia(costo, bs_precio(clave, costo)) + f" [{tipo}]{extra}")
     enviar(chat_id, "\n".join(lineas)[:4000])
     return {"status": "ok"}
