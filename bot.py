@@ -1884,11 +1884,19 @@ def bs_emparejar(items, claves=None):
                     hits.append(it)
             if len(hits) > 1:
                 hits = [it for it in hits if (_bs_numeros(it.get("name"))[:1] == [n])]
+            if len(hits) > 1:
+                # preferir el nombre exacto "... N BC" / "N Gold" / "N Oro" (sin extras)
+                exactos = [it for it in hits if re.search(rf"(?<![\d.]){n}\s*(bc|gold|oro)\s*$", str(it.get("name") or ""), re.I)]
+                if exactos:
+                    hits = exactos
         if len(hits) == 1:
             res[clave] = hits[0]
         elif len(hits) > 1:
             print(f"[BS] paquete {clave}: {len(hits)} productos posibles, fija BS_IDS", flush=True)
+            _bs_ambiguos[clave] = hits
     return res
+
+_bs_ambiguos = {}
 
 def _bs_costo(clave, it):
     costo = BS_COSTOS[clave]
@@ -1951,14 +1959,8 @@ def bs_teclado(productos):
     return {"keyboard": filas, "resize_keyboard": True, "one_time_keyboard": True}
 
 def bs_texto_lista(productos):
-    txt = f"{BS_NOMBRE}\nElige el monto:\n"
-    oro = [p for p in productos if p["seccion"] == "oro"]
-    deal = [p for p in productos if p["seccion"] == "deal"]
-    if oro:
-        txt += "\nORO\n" + "\n".join(f"• {bs_etiqueta(p)}" for p in oro) + "\n"
-    if deal:
-        txt += "\nDEAL\n" + "\n".join(f"• {bs_etiqueta(p)}" for p in deal) + "\n"
-    return txt
+    # solo un encabezado corto: los montos ya salen en los botones (arriba ORO, abajo DEAL)
+    return f"{BS_NOMBRE}\nElige el monto en los botones de abajo:\nArriba ORO, abajo DEAL."
 
 def bs_activo_para(usuario, es_admin):
     """Admin siempre; locales (no clientes) salvo BS_SOLO_ADMIN=1."""
@@ -2080,12 +2082,18 @@ def bs_mostrar_catalogo(chat_id):
     if len(bs) > 30:
         lineas.append(f"... y {len(bs) - 30} mas")
     enviar(chat_id, "\n".join(lineas)[:4000])
+    _bs_ambiguos.clear()
     mapa = bs_emparejar(items)
     lineas = ["Paquetes del bot (costo -> venta = ganancia):"]
     for clave in BS_ARRIBA + BS_DEALS:
         it = mapa.get(clave)
         if not it:
-            lineas.append(f"{bs_nombre_corto(clave)}: NO ENCONTRADO")
+            amb = _bs_ambiguos.get(clave)
+            if amb:
+                lineas.append(f"{bs_nombre_corto(clave)}: VARIOS posibles: " + " / ".join(
+                    f"{x.get('name')} [{x.get('product_id')}]" for x in amb[:4]))
+            else:
+                lineas.append(f"{bs_nombre_corto(clave)}: NO ENCONTRADO")
             continue
         costo = _bs_costo(clave, it)
         extra = ""
