@@ -1777,7 +1777,7 @@ def vigilar_fila_cli(fila):
 # =====================================================================
 # ===== BLOOD STRIKE (Central One, region GLOBAL, recarga directa con el ID del jugador) =====
 # Visible SOLO para locales y Admin (los clientes reciben "opcion no disponible"). Nunca se nombra al mayorista.
-# Orden de la lista: arriba "0.49 DEAL" + 7 packs de ORO (precios fijos); abajo los DEAL 0.99..9.99
+# Orden de la lista: arriba 51 BC + 7 packs de ORO (precios fijos); abajo los DEAL 0.49..9.99
 # (precio fijo = valor del DEAL redondeado, p.ej. 0.99 -> 1.00).
 # Env: C1_API_KEY (la misma de TCG CO), BS_IDS (JSON {"105": "<uuid>", "0.99": "<uuid>"}), BS_REGION, BS_SOLO_ADMIN=1.
 # =====================================================================
@@ -1792,17 +1792,18 @@ BS_DEAL_MARKUP = Decimal("1.15")
 
 # Precios de venta FIJOS (USD) - EDITA AQUI
 BS_PRECIOS_FIJOS = {   # clave = paquete
-    "0.49": "0.50",    # 0.49 DEAL (va arriba, junto al oro)
+    "51": "0.50",      # 51 BC (va arriba, junto al oro)
+    "0.49": "0.50",    # 0.49 DEAL (va con los DEAL)
     "105": "0.85", "320": "2.60", "540": "4.30", "645": "5.15", "1100": "8.60", "2260": "17.20", "5800": "43.00",
     # DEAL: valor redondeado (0.99 -> 1.00)
     "0.99": "1.00", "1.99": "2.00", "2.99": "3.00", "3.99": "4.00", "4.99": "5.00",
     "5.99": "6.00", "6.99": "7.00", "7.99": "8.00", "8.99": "9.00", "9.99": "10.00",
 }
-BS_ARRIBA = ["0.49", "105", "320", "540", "645", "1100", "2260", "5800"]   # 0.49 DEAL primero, luego el oro
-BS_DEALS = ["0.99", "1.99", "2.99", "3.99", "4.99", "5.99", "6.99", "7.99", "8.99", "9.99"]   # costo x 1.15
+BS_ARRIBA = ["51", "105", "320", "540", "645", "1100", "2260", "5800"]   # oro (BC), 51 primero
+BS_DEALS = ["0.49", "0.99", "1.99", "2.99", "3.99", "4.99", "5.99", "6.99", "7.99", "8.99", "9.99"]   # costo x 1.15
 # Costos de respaldo (4 decimales) si el catalogo no responde - portal 2026-12-09
 BS_COSTOS = {
-    "105": "0.7149", "320": "2.1417", "540": "3.5686", "645": "4.2977", "1100": "7.1373", "2260": "14.2772", "5800": "35.6889",
+    "51": "0.3915", "105": "0.7149", "320": "2.1417", "540": "3.5686", "645": "4.2977", "1100": "7.1373", "2260": "14.2772", "5800": "35.6889",
     "0.49": "0.3915", "0.99": "0.7626", "1.99": "1.5453", "2.99": "2.3281", "3.99": "3.1108", "4.99": "3.9047",
     "5.99": "4.6258", "6.99": "5.3985", "7.99": "6.1913", "8.99": "7.0256", "9.99": "7.7982",
 }
@@ -1819,7 +1820,7 @@ def bs_precio_deal(costo):
     return float((Decimal(str(costo)) * BS_DEAL_MARKUP).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 def bs_precio(clave, costo):
-    """Precio de venta: fijo (oro y 0.49 DEAL) o costo x 1.15 (resto de DEAL)."""
+    """Precio de venta: fijo (oro y DEAL) o costo x 1.15 (resto de DEAL)."""
     if clave in BS_PRECIOS_FIJOS:
         return precio_venta(BS_PRECIOS_FIJOS, clave)
     return bs_precio_deal(costo)
@@ -1909,7 +1910,7 @@ def avisar_bs_bloqueado(clave, costo, precio):
                   f"BS_PRECIOS_FIJOS (app.py) si quieres seguir vendiendolo.")
 
 def bs_productos_con_precio():
-    """Paquetes comprables ahora, en orden: 0.49 DEAL + oro (seccion 'oro'), luego DEAL 0.99..9.99 (seccion 'deal')."""
+    """Paquetes comprables ahora, en orden: 51 BC + oro (seccion 'oro'), luego DEAL 0.49..9.99 (seccion 'deal')."""
     mapa = bs_emparejar(c1_catalogo())
     productos = []
     for clave in BS_ARRIBA + BS_DEALS:
@@ -1936,7 +1937,7 @@ def bs_etiqueta(p):
     return f"{p['corto']} ${p['precio']:.2f}"
 
 def bs_teclado(productos):
-    """Teclado: primero la seccion de arriba (0.49 DEAL + oro), fila nueva para los DEAL, y Menu."""
+    """Teclado: primero la seccion de arriba (51 BC + oro), fila nueva para los DEAL, y Menu."""
     filas = []
     for sec in ("oro", "deal"):
         fila = []
