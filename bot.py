@@ -373,6 +373,10 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
             f"TCG RG:\n/tcgrg - Recarga TCG RG Free Fire\n"
             f"/tcgrgsaldo - Saldo TCG RG\n/tcgrgestado <pedido> - Estado de pedido TCG RG\n\n"
             f"Blood Strike:\n/bloodstrike - Recarga Blood Strike (/bs)\n/bscatalogo - Paquetes y ganancia\n\n"
+            f"Ventas manuales:\n/v <ID> <monto> - Registrar venta\n/historial <ID> - Historial de un ID\n"
+            f"/cargarpines <monto> - Cargar pines\n/stock - Pines disponibles\n/quitarpin <pin> - Anular pin\n"
+            f"/nota <ref> <texto> - Nota a una venta\n/reportecsv - Excel del mes (/reporte dias 7)\n"
+            f"/promos - Cuando vuelve la promo RD\n\n"
             f"/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
     else:
         extra = ""
@@ -470,6 +474,10 @@ def webhook():
         if paso not in ("menu", "procesando"):
             sesiones[chat_id]["paso"] = "menu"
             paso = "menu"
+
+    r = webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin)
+    if r is not None:
+        return r
 
     if texto == "/saldo":
         if es_admin:
@@ -2911,6 +2919,524 @@ def vigilar_fila_rg(fila):
     sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
     return None
 
+# =====================================================================
+# v14: VENTAS MANUALES + STOCK DE PINES + ANALISIS DE LA PROMO RD (solo Admin)
+#   /v <ID> <monto>        registrar una venta hecha a mano (tambien /venta)
+#   /historial <ID>        linea de tiempo de un ID
+#   /cargarpines <monto>   cargar pines Hype (en el mismo mensaje o en el siguiente)
+#   /stock [monto]         pines disponibles
+#   /quitarpin <pin>       anular un pin
+#   /nota <ref> <texto>    nota a una venta
+#   /reportecsv, /reporte mes AAAA-MM | /reporte dias N   CSV para Excel
+#   /promos                cuando vuelve la promo 50% de PagoStore RD
+# Tablas: ventas_manual y pines_stock (bloque v14 de supabase_rpc.sql).
+# =====================================================================
+from datetime import timezone as _tz, timedelta as _td
+
+TZ_EC = _tz(_td(hours=-5), "EC")    # Guayaquil (sin horario de verano)
+TZ_RD = _tz(_td(hours=-4), "RD")    # Republica Dominicana (sin horario de verano)
+PIN_ALERTA = int(os.environ.get("PIN_ALERTA", "3") or 3)
+URL_VM = f"{SUPABASE_URL}/rest/v1/ventas_manual"
+URL_PINES = f"{SUPABASE_URL}/rest/v1/pines_stock"
+
+VM_MONTOS = ["100", "310", "520", "1060", "2180", "5600"]
+VM_DOLARES = {"100": 1, "310": 3, "520": 5, "1060": 10, "2180": 20, "5600": 50}
+VM_ALIAS = {"110": "100", "341": "310", "572": "520", "1166": "1060", "2398": "2180", "6160": "5600",
+            "1": "100", "3": "310", "5": "520", "10": "1060", "20": "2180", "50": "5600"}
+
+VM_PROMO_SI = "PagoStore promo ✅"
+VM_PROMO_NO = "PagoStore sin promo ❌"
+VM_METODOS = {   # boton -> metodo guardado
+    VM_PROMO_SI: "pagostore_promo",
+    VM_PROMO_NO: "pagostore_sin_promo",
+    "PIN Hype": "pin_hype",
+    "Central One": "central_one",
+    "Pinxtore": "pinxtore",
+    "TiendaGift": "tiendagift",
+    "Otro": "otro",
+}
+VM_NOMBRES = {v: k for k, v in VM_METODOS.items()}
+VM_NOMBRES.update({"pagostore_promo": "PagoStore promo", "pagostore_sin_promo": "PagoStore sin promo"})
+VM_LISTO = "Listo"
+VM_FALTA_SQL = ("Faltan las tablas de ventas manuales en Supabase.\n"
+                "Ejecuta el bloque v14 de supabase_rpc.sql en Supabase > SQL Editor y vuelve a intentar.")
+VM_SOLO_ADMIN = "Solo el admin puede usar esto."
+VM_CMDS = ("/v", "/venta", "/historial", "/cargarpines", "/stock", "/quitarpin", "/nota", "/reportecsv", "/promos")
+PIN_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+class FaltaTabla(Exception):
+    pass
+
+def vm_monto(valor):
+    v = str(valor or "").strip().replace("$", "")
+    v = VM_ALIAS.get(v, v)
+    return v if v in VM_MONTOS else None
+
+def vm_id_valido(valor):
+    return bool(re.fullmatch(r"\d{6,13}", str(valor or "").strip()))
+
+def pin_corto(pin):
+    return "..." + str(pin or "")[-4:] if pin else ""
+
+def extraer_pines(texto):
+    """Pines tipo UUID, en mayusculas, sin repetir (en el orden en que vienen). Ignora lo demas de la linea."""
+    vistos = []
+    for m in PIN_RE.findall(texto or ""):
+        p = m.upper()
+        if p not in vistos:
+            vistos.append(p)
+    return vistos
+
+def _utc_iso(dt):
+    return dt.astimezone(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _dt_fila(fila, campo="creado"):
+    try:
+        v = str(fila.get(campo)).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(v)
+        return dt if dt.tzinfo else dt.replace(tzinfo=_tz.utc)
+    except Exception:
+        return None
+
+def _fmt(dt, tz=TZ_EC, hora=True):
+    if not dt:
+        return "?"
+    d = dt.astimezone(tz)
+    return d.strftime("%d/%m %H:%M") if hora else d.strftime("%d/%m")
+
+def _vm_req(metodo, url, **kw):
+    """Llamada a Supabase. Lanza FaltaTabla si la tabla no existe; RuntimeError en otro error."""
+    r = getattr(requests, metodo)(url, headers=kw.pop("headers", HEADERS_SB), timeout=15, **kw)
+    if r.status_code >= 300:
+        if _sb_tabla_falta(r):
+            raise FaltaTabla()
+        print(f"[VENTAS] supabase {metodo} {url.split('/rest/v1/')[-1].split('?')[0]} -> {r.status_code}", flush=True)
+        raise RuntimeError(f"supabase {r.status_code}")
+    try:
+        return r.json()
+    except Exception:
+        return None
+
+_REP = dict(HEADERS_SB, Prefer="return=representation")
+
+def vm_guardar(orden, id_jugador, monto, metodo, promo=None, pin=None, nota=None):
+    fila = {"orden": orden, "id_jugador": id_jugador, "monto": monto, "metodo": metodo,
+            "promo": promo, "pin": pin, "nota": nota}
+    data = _vm_req("post", URL_VM, headers=_REP, json=fila)
+    return data[0] if isinstance(data, list) and data else dict(fila, id=None)
+
+def vm_listar(filtro="", limite=100, orden="creado.desc"):
+    data = _vm_req("get", f"{URL_VM}?select=*{filtro}&order={orden}&limit={limite}")
+    return data if isinstance(data, list) else []
+
+def vm_poner_nota(venta_id, nota):
+    data = _vm_req("patch", f"{URL_VM}?id=eq.{venta_id}", headers=_REP, json={"nota": nota[:300]})
+    return isinstance(data, list) and len(data) > 0
+
+def pines_cargar(monto, pines):
+    """Inserta pines nuevos; los que ya existen se saltan. Devuelve (agregados, duplicados)."""
+    if not pines:
+        return 0, 0
+    filas = [{"pin": p, "monto": monto} for p in pines]
+    data = _vm_req("post", f"{URL_PINES}?on_conflict=pin",
+                   headers=dict(HEADERS_SB, Prefer="resolution=ignore-duplicates,return=representation"), json=filas)
+    agregados = len(data) if isinstance(data, list) else 0
+    return agregados, len(pines) - agregados
+
+def pines_contar():
+    data = _vm_req("get", f"{URL_PINES}?estado=eq.disponible&select=monto&limit=10000")
+    cuenta = {m: 0 for m in VM_MONTOS}
+    for f in data or []:
+        m = str(f.get("monto"))
+        cuenta[m] = cuenta.get(m, 0) + 1
+    return cuenta
+
+def pines_disponibles(monto, limite=5):
+    data = _vm_req("get", f"{URL_PINES}?monto=eq.{monto}&estado=eq.disponible&select=id,pin,monto"
+                          f"&order=cargado.asc,id.asc&limit={limite}")
+    return data if isinstance(data, list) else []
+
+def pin_tomar(monto, id_jugador):
+    """Toma el pin mas antiguo disponible de ese monto de forma atomica (PATCH condicional).
+    Si otro lo gano primero, prueba el siguiente. Devuelve la fila o None si no hay."""
+    for _ in range(3):
+        candidatos = pines_disponibles(monto)
+        if not candidatos:
+            return None
+        for c in candidatos:
+            data = _vm_req("patch", f"{URL_PINES}?id=eq.{c['id']}&estado=eq.disponible", headers=_REP,
+                           json={"estado": "usado", "usado": _utc_iso(ahora_utc()), "id_jugador": id_jugador})
+            if isinstance(data, list) and data:
+                return data[0]
+    return None
+
+def pin_ligar_venta(pin_id, venta_id):
+    try:
+        _vm_req("patch", f"{URL_PINES}?id=eq.{pin_id}", json={"venta_id": venta_id})
+    except Exception:
+        pass
+
+def pin_anular(pin):
+    data = _vm_req("patch", f"{URL_PINES}?pin=eq.{pin}&estado=eq.disponible", headers=_REP, json={"estado": "anulado"})
+    return isinstance(data, list) and len(data) > 0
+
+def enviar_pin(chat_id, pin):
+    """El pin solo, en monoespaciado, para copiarlo facil."""
+    requests.post(f"{URL_TELEGRAM}/sendMessage", json={
+        "chat_id": chat_id, "text": pin, "entities": [{"type": "code", "offset": 0, "length": len(pin)}]})
+
+def enviar_documento(chat_id, nombre, contenido, caption=""):
+    requests.post(f"{URL_TELEGRAM}/sendDocument", data={"chat_id": chat_id, "caption": caption[:1000]},
+                  files={"document": (nombre, contenido, "text/csv")}, timeout=60)
+
+# ---------- historial / avisos ----------
+def _dias_entre(a, b, tz=TZ_EC):
+    return (b.astimezone(tz).date() - a.astimezone(tz).date()).days
+
+def _mismo_mes(a, b, tz=TZ_EC):
+    a, b = a.astimezone(tz), b.astimezone(tz)
+    return (a.year, a.month) == (b.year, b.month)
+
+def vm_texto_historial(id_jugador, monto, filas, ahora=None):
+    """Resumen corto para /v: ultima observacion por monto y avisos del monto pedido."""
+    ahora = ahora or ahora_utc()
+    obs = [f for f in filas if f.get("promo") is not None and _dt_fila(f)]
+    if not filas:
+        return "Sin registros de este ID."
+    lineas = []
+    ultimo = {}
+    for f in sorted(obs, key=_dt_fila, reverse=True):
+        ultimo.setdefault(str(f.get("monto")), f)
+    if ultimo:
+        partes = [f"{m} {'✅' if ultimo[m]['promo'] else '❌'} {_fmt(_dt_fila(ultimo[m]), hora=False)}"
+                  for m in VM_MONTOS if m in ultimo]
+        lineas.append("Promo por monto: " + " | ".join(partes))
+    del_monto = [f for f in obs if str(f.get("monto")) == monto]
+    usada = max((f for f in del_monto if f["promo"]), key=_dt_fila, default=None)
+    sin = max((f for f in del_monto if not f["promo"]), key=_dt_fila, default=None)
+    for f, que in ((usada, "usada"), (sin, "no disponible")):
+        if not f:
+            continue
+        dt = _dt_fila(f)
+        dias = _dias_entre(dt, ahora)
+        mes = _mismo_mes(dt, ahora)
+        aviso = "⚠️ " if (mes or dias <= 30) else ""
+        lineas.append(f"{aviso}Promo {monto} {que} el {_fmt(dt, hora=False)} (hace {dias} dias, {'mismo mes' if mes else 'otro mes'})")
+    if not usada and not sin:
+        lineas.append(f"Promo {monto}: sin datos todavia.")
+    ventas = [f for f in filas if f.get("metodo") != "pagostore_sin_promo"]
+    if ventas:
+        f = max(ventas, key=lambda x: _dt_fila(x) or ahora)
+        lineas.append(f"Ultima venta: {_fmt(_dt_fila(f))} | {f.get('monto')} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}")
+    return "\n".join(lineas)
+
+def vm_linea(f):
+    promo = "" if f.get("promo") is None else (" | promo ✅" if f["promo"] else " | sin promo ❌")
+    pin = f" | pin {pin_corto(f['pin'])}" if f.get("pin") else ""
+    nota = f" | {f['nota']}" if f.get("nota") else ""
+    return (f"{_fmt(_dt_fila(f))} | {f.get('monto')} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}"
+            f"{promo}{pin}{nota} | #{f.get('id')}")
+
+# ---------- analisis de la promo ----------
+def promo_casos(filas):
+    """Casos donde la promo 'volvio': una observacion (usada ✅ o no disponible ❌) seguida mas tarde
+    por un uso ✅ del mismo ID y monto. Se compara con la observacion anterior mas reciente."""
+    grupos = {}
+    for f in filas:
+        if f.get("promo") is None or not _dt_fila(f):
+            continue
+        grupos.setdefault((str(f.get("id_jugador")), str(f.get("monto"))), []).append(f)
+    casos = []
+    for (idj, monto), fs in grupos.items():
+        fs.sort(key=_dt_fila)
+        for antes, despues in zip(fs, fs[1:]):
+            if not despues["promo"]:
+                continue
+            a, b = _dt_fila(antes), _dt_fila(despues)
+            casos.append({"id": idj, "monto": monto, "antes": a, "despues": b,
+                          "antes_uso": bool(antes["promo"]),
+                          "dias": round((b - a).total_seconds() / 86400, 1),
+                          "mes_nuevo": not _mismo_mes(a, b, TZ_EC),
+                          "mes_nuevo_rd": not _mismo_mes(a, b, TZ_RD)})
+    return casos, grupos
+
+def promo_texto(filas):
+    casos, grupos = promo_casos(filas)
+    n_obs = sum(len(v) for v in grupos.values())
+    if not n_obs:
+        return ("Aun no hay datos de la promo RD.\n"
+                "Registra cada revision con /v: 'PagoStore promo ✅' si la tenia o 'PagoStore sin promo ❌' si no. "
+                "Con el tiempo aqui veras cuando vuelve la promo.")
+    cab = f"Promo 50% PagoStore RD\nRevisiones: {n_obs} ({len(grupos)} ID+monto)\n"
+    if not casos:
+        return (cab + "\nTodavia no hay casos de promo que haya vuelto a un ID.\n"
+                "Cuando un ID que ya la uso (o no la tenia) vuelva con promo ✅, aqui aparece.")
+    x = sum(1 for c in casos if c["mes_nuevo"])
+    y = len(casos) - x
+    zmin = min(c["dias"] for c in casos)
+    mejor = min(casos, key=lambda c: (c["dias"], not c["antes_uso"]))
+    def linea(c):
+        mes = "mes nuevo" if c["mes_nuevo"] else "mismo mes"
+        if c["mes_nuevo"] != c["mes_nuevo_rd"]:
+            mes += f" (en hora RD: {'mes nuevo' if c['mes_nuevo_rd'] else 'mismo mes'})"
+        return (f"ID {c['id']} | {c['monto']}: {'usada' if c['antes_uso'] else 'sin promo'} {_fmt(c['antes'])} "
+                f"(RD {_fmt(c['antes'], TZ_RD)}) -> volvio {_fmt(c['despues'])} (RD {_fmt(c['despues'], TZ_RD)}) "
+                f"= {c['dias']:g} dias, {mes}")
+    txt = (cab + f"\n{len(casos)} casos: volvio en mes nuevo {x} veces; volvio dentro del mismo mes {y} veces; "
+           f"dias minimos entre uso y vuelta {zmin:g}.\n\n"
+           f"Caso mas util (la vuelta mas rapida):\n{linea(mejor)}\n")
+    otros = sorted(casos, key=lambda c: c["despues"], reverse=True)[:8]
+    txt += "\nUltimos casos:\n" + "\n".join(linea(c) for c in otros) + "\n"
+    if y == 0 and zmin < 28:
+        lectura = ("Todas las vueltas fueron en un mes nuevo, y algunas en menos de 28 dias: "
+                   "apunta a que la promo se reinicia el dia 1 de cada mes.")
+    elif y > 0 and x == 0:
+        lectura = ("Las vueltas pasan dentro del mismo mes: no depende del mes calendario. "
+                   "Mira los dias: si siempre son unos 30, va por jugador (cada ~30 dias).")
+    elif y > 0:
+        lectura = ("Hay vueltas en mes nuevo y tambien dentro del mismo mes: aun no hay un patron claro. "
+                   "Sigue registrando, sobre todo los 'sin promo' a fin y a inicio de mes.")
+    else:
+        lectura = ("Todas las vueltas fueron en mes nuevo, pero con 28 dias o mas: todavia no se puede "
+                   "separar 'dia 1 del mes' de 'cada ~30 dias'. Lo que mas ayuda: revisar IDs que la usaron "
+                   "a fin de mes apenas empiece el mes siguiente.")
+    hora = " Las horas en RD van entre parentesis, por si el reinicio sigue la hora de RD."
+    return txt + "\nComo leerlo: " + lectura + hora
+
+# ---------- reporte CSV ----------
+def vm_rango(args, ahora=None):
+    """args: [] | ['mes','2026-12'] | ['dias','7'] | ['2026-12']. Devuelve (desde_utc, hasta_utc, titulo) o None."""
+    ahora = (ahora or ahora_utc()).astimezone(TZ_EC)
+    a = [x.lower() for x in args]
+    if a and a[0] == "mes":
+        a = a[1:]
+    if not a:
+        y, m = ahora.year, ahora.month
+    elif len(a) == 2 and a[0] == "dias" and a[1].isdigit() and 0 < int(a[1]) <= 3660:
+        n = int(a[1])
+        desde = (ahora - _td(days=n - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return desde, ahora + _td(minutes=1), f"ultimos {n} dias"
+    elif len(a) == 1 and re.fullmatch(r"\d{4}-\d{1,2}", a[0]) and 1 <= int(a[0].split("-")[1]) <= 12:
+        y, m = int(a[0].split("-")[0]), int(a[0].split("-")[1])
+    else:
+        return None
+    desde = datetime(y, m, 1, tzinfo=TZ_EC)
+    hasta = datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=TZ_EC)
+    return desde, hasta, f"{y}-{m:02d}"
+
+def vm_csv(filas):
+    import csv, io
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    w.writerow(["fecha", "id_jugador", "monto", "metodo", "promo", "pin", "nota", "orden"])
+    for f in filas:
+        dt = _dt_fila(f)
+        promo = "" if f.get("promo") is None else ("si" if f["promo"] else "no")
+        w.writerow([dt.astimezone(TZ_EC).strftime("%Y-%m-%d %H:%M") if dt else "", f.get("id_jugador") or "",
+                    f.get("monto") or "", VM_NOMBRES.get(f.get("metodo"), f.get("metodo") or ""), promo,
+                    str(f.get("pin") or "")[-4:], f.get("nota") or "", f.get("orden") or ""])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+def vm_resumen(filas, titulo):
+    ventas = [f for f in filas if f.get("metodo") != "pagostore_sin_promo"]
+    obs_no = len(filas) - len(ventas)
+    por_met, por_monto = {}, {}
+    for f in ventas:
+        k = VM_NOMBRES.get(f.get("metodo"), f.get("metodo"))
+        por_met[k] = por_met.get(k, 0) + 1
+        por_monto[str(f.get("monto"))] = por_monto.get(str(f.get("monto")), 0) + 1
+    t = f"Reporte {titulo}: {len(ventas)} ventas"
+    if obs_no:
+        t += f" + {obs_no} revisiones sin promo"
+    if por_met:
+        t += "\nPor metodo: " + ", ".join(f"{k} {v}" for k, v in sorted(por_met.items(), key=lambda x: -x[1]))
+        t += "\nPor monto: " + ", ".join(f"{m}: {por_monto[m]}" for m in VM_MONTOS + sorted(set(por_monto) - set(VM_MONTOS)) if m in por_monto)
+    return t
+
+def vm_reporte(chat_id, args):
+    rango = vm_rango(args)
+    if not rango:
+        enviar(chat_id, "Uso: /reportecsv (mes actual), /reporte mes 2026-12 o /reporte dias 7")
+        return {"status": "ok"}
+    desde, hasta, titulo = rango
+    filas = vm_listar(f"&creado=gte.{_utc_iso(desde)}&creado=lt.{_utc_iso(hasta)}", limite=10000, orden="creado.asc")
+    if not filas:
+        enviar(chat_id, f"No hay ventas manuales en {titulo}.")
+        return {"status": "ok"}
+    resumen = vm_resumen(filas, titulo)
+    enviar_documento(chat_id, f"ventas_{titulo.replace(' ', '_')}.csv", vm_csv(filas), resumen)
+    enviar(chat_id, resumen)
+    return {"status": "ok"}
+
+# ---------- flujo /v ----------
+def vm_teclado(sin_pagostore=False, sin_pin=False):
+    ops = [k for k in VM_METODOS if not (sin_pagostore and k.startswith("PagoStore")) and not (sin_pin and k == "PIN Hype")]
+    return botones(ops)
+
+def vm_texto_stock(cuenta):
+    return " | ".join(f"{m}: {cuenta.get(m, 0)}" for m in VM_MONTOS)
+
+def vm_registrar(chat_id, sesion, boton):
+    vm = sesion["vm"]
+    idj, monto, orden = vm["id"], vm["monto"], vm["orden"]
+    metodo = VM_METODOS[boton]
+    if metodo == "pagostore_sin_promo":
+        vm_guardar(orden, idj, monto, metodo, promo=False)
+        vm["sin_pagostore"] = True
+        enviar(chat_id, f"Anotado: {monto} sin promo para {idj}. Con que lo recargaste?",
+               vm_teclado(True, vm.get("sin_pin", False)))
+        return {"status": "ok"}
+    pin = None
+    if metodo == "pin_hype":
+        fila_pin = pin_tomar(monto, idj)
+        if not fila_pin:
+            vm["sin_pin"] = True
+            enviar(chat_id, f"No hay pines de {monto} en stock. Elige otro metodo:",
+                   vm_teclado(vm.get("sin_pagostore", False), True))
+            return {"status": "ok"}
+        pin = fila_pin["pin"]
+    venta = vm_guardar(orden, idj, monto, metodo, promo=True if metodo == "pagostore_promo" else None, pin=pin)
+    ref = venta.get("id")
+    if pin:
+        pin_ligar_venta(fila_pin["id"], ref)
+        enviar_pin(chat_id, pin)
+    sesion["paso"] = "vm_nota"
+    sesion["vm"] = {"venta_id": ref}
+    enviar(chat_id, f"✅ Registrado #{ref}: {idj} | {monto} | {VM_NOMBRES[metodo]}. "
+                    f"Escribe una nota (cliente, precio) o toca Listo.", botones([VM_LISTO]))
+    if pin:
+        try:
+            quedan = pines_contar().get(monto, 0)
+            if quedan <= PIN_ALERTA:
+                enviar(chat_id, f"⚠️ Quedan {quedan} pines de {monto}. Carga mas con /cargarpines {monto}")
+        except Exception:
+            pass
+    return {"status": "ok"}
+
+def vm_cmd_v(chat_id, partes):
+    if len(partes) < 3 or not vm_id_valido(partes[1]) or not vm_monto(partes[2]):
+        enviar(chat_id, "Uso: /v <ID> <monto>\nEj: /v 123456789 520\nMontos: 100 310 520 1060 2180 5600\n"
+                        "(ID: solo numeros, 6 a 13 cifras)")
+        return {"status": "ok"}
+    idj, monto = partes[1], vm_monto(partes[2])
+    filas = vm_listar(f"&id_jugador=eq.{idj}", limite=200)
+    sesiones[chat_id]["paso"] = "vm_metodo"
+    sesiones[chat_id]["vm"] = {"id": idj, "monto": monto, "orden": uuid.uuid4().hex[:8]}
+    enviar(chat_id, f"ID {idj} | {monto} 💎 (" + "$" + f"{VM_DOLARES[monto]})\n{vm_texto_historial(idj, monto, filas)}\n\nComo salio?",
+           vm_teclado())
+    return {"status": "ok"}
+
+def vm_cmd_pines(chat_id, monto, texto):
+    pines = extraer_pines(texto)
+    if not pines:
+        sesiones[chat_id]["paso"] = "vm_pines"
+        sesiones[chat_id]["vm_pines_monto"] = monto
+        enviar(chat_id, f"Pega los pines de {monto} (uno por linea):", teclado_menu())
+        return {"status": "ok"}
+    agregados, dup = pines_cargar(monto, pines)
+    sesiones[chat_id]["paso"] = "menu"
+    sesiones[chat_id].pop("vm_pines_monto", None)
+    stock = pines_contar().get(monto, 0)
+    enviar(chat_id, f"Pines {monto}: {agregados} agregados, {dup} repetidos (ya estaban). Stock de {monto}: {stock}")
+    return {"status": "ok"}
+
+def _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
+    partes = texto.split()
+    cmd = partes[0].lower() if partes and texto.startswith("/") else ""
+    es_cmd = cmd in VM_CMDS or (cmd == "/reporte" and len(partes) > 1)
+    if not es_cmd and paso not in ("vm_metodo", "vm_nota", "vm_pines"):
+        return None
+    if not es_admin:
+        if es_cmd:
+            enviar(chat_id, VM_SOLO_ADMIN)
+            return {"status": "ok"}
+        return None
+    if cmd in ("/v", "/venta"):
+        return vm_cmd_v(chat_id, partes)
+    if cmd == "/historial":
+        if len(partes) < 2 or not vm_id_valido(partes[1]):
+            enviar(chat_id, "Uso: /historial <ID>")
+            return {"status": "ok"}
+        filas = vm_listar(f"&id_jugador=eq.{partes[1]}", limite=30)
+        if not filas:
+            enviar(chat_id, f"No hay registros del ID {partes[1]}.")
+        else:
+            enviar(chat_id, f"Historial {partes[1]} (lo mas nuevo primero):\n" + "\n".join(vm_linea(f) for f in filas))
+        return {"status": "ok"}
+    if cmd == "/cargarpines":
+        monto = vm_monto(partes[1]) if len(partes) > 1 else None
+        if not monto:
+            enviar(chat_id, "Uso: /cargarpines <monto> y luego los pines\nEj: /cargarpines 520")
+            return {"status": "ok"}
+        return vm_cmd_pines(chat_id, monto, texto.split(None, 2)[2] if len(partes) > 2 else "")
+    if cmd == "/stock":
+        cuenta = pines_contar()
+        msg = f"Pines disponibles:\n{vm_texto_stock(cuenta)}\nTotal: {sum(cuenta.values())}"
+        monto = vm_monto(partes[1]) if len(partes) > 1 else None
+        if monto:
+            lista = pines_disponibles(monto, limite=50)
+            msg += f"\n\n{monto} (orden de salida): " + (", ".join(pin_corto(p["pin"]) for p in lista) or "ninguno")
+        enviar(chat_id, msg)
+        return {"status": "ok"}
+    if cmd == "/quitarpin":
+        pines = extraer_pines(texto)
+        if not pines:
+            enviar(chat_id, "Uso: /quitarpin <pin completo>")
+            return {"status": "ok"}
+        enviar(chat_id, f"Pin {pin_corto(pines[0])} anulado." if pin_anular(pines[0])
+               else f"No encontre el pin {pin_corto(pines[0])} disponible (no existe o ya se uso).")
+        return {"status": "ok"}
+    if cmd == "/nota":
+        if len(partes) < 3 or not partes[1].lstrip("#").isdigit():
+            enviar(chat_id, "Uso: /nota <ref> <texto>\nEj: /nota 15 Juan pago 4.50")
+            return {"status": "ok"}
+        ref = partes[1].lstrip("#")
+        ok = vm_poner_nota(ref, texto.split(None, 2)[2])
+        enviar(chat_id, f"Nota guardada en #{ref}." if ok else f"No encontre la venta #{ref}.")
+        return {"status": "ok"}
+    if cmd in ("/reportecsv", "/reporte"):
+        return vm_reporte(chat_id, partes[1:])
+    if cmd == "/promos":
+        filas = vm_listar("&promo=not.is.null", limite=10000, orden="creado.asc")
+        enviar(chat_id, promo_texto(filas))
+        return {"status": "ok"}
+    if paso == "vm_pines":
+        return vm_cmd_pines(chat_id, sesion.get("vm_pines_monto"), texto)
+    if paso == "vm_metodo":
+        vm = sesion.get("vm") or {}
+        permitidos = [k for k in VM_METODOS if not (vm.get("sin_pagostore") and k.startswith("PagoStore"))
+                      and not (vm.get("sin_pin") and k == "PIN Hype")]
+        if texto not in permitidos:
+            enviar(chat_id, "Elige una opcion de los botones.", vm_teclado(vm.get("sin_pagostore", False), vm.get("sin_pin", False)))
+            return {"status": "ok"}
+        return vm_registrar(chat_id, sesion, texto)
+    if paso == "vm_nota":
+        ref = (sesion.get("vm") or {}).get("venta_id")
+        sesion["paso"] = "menu"
+        sesion.pop("vm", None)
+        if texto.strip().lower() == VM_LISTO.lower():
+            enviar(chat_id, "Listo.", QUITAR_TECLADO)
+        elif ref and vm_poner_nota(ref, texto.strip()):
+            enviar(chat_id, f"Nota guardada en #{ref}.", QUITAR_TECLADO)
+        else:
+            enviar(chat_id, "No se pudo guardar la nota. Usa /nota <ref> <texto>.", QUITAR_TECLADO)
+        return {"status": "ok"}
+    return None
+
+def webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
+    """Ventas manuales (solo Admin). Devuelve None si el mensaje no es de esta seccion."""
+    try:
+        return _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin)
+    except FaltaTabla:
+        if chat_id in sesiones:
+            sesiones[chat_id]["paso"] = "menu"
+        enviar(chat_id, VM_FALTA_SQL, QUITAR_TECLADO)
+        return {"status": "ok"}
+    except Exception as e:
+        print(f"[VENTAS] error: {type(e).__name__}", flush=True)
+        enviar(chat_id, "No se pudo completar (error con Supabase). Intenta de nuevo.")
+        return {"status": "ok"}
+
 # ===== Vigilante de pedidos TCG pendientes (persistido en Supabase) =====
 URL_PEND = f"{SUPABASE_URL}/rest/v1/pendientes_tcg"
 
@@ -3109,7 +3635,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v13", 200
+    return "Bot activo v14", 200
 
 iniciar_vigilante()
 
