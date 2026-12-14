@@ -2941,6 +2941,13 @@ URL_PINES = f"{SUPABASE_URL}/rest/v1/pines_stock"
 
 VM_MONTOS = ["100", "310", "520", "1060", "2180", "5600"]
 VM_DOLARES = {"100": 1, "310": 3, "520": 5, "1060": 10, "2180": 20, "5600": 50}
+VM_ETIQ = {"100": "110", "310": "341", "520": "572", "1060": "1166", "2180": "2398", "5600": "6160"}
+VM_BOTONES_MONTO = [VM_ETIQ[m] for m in VM_MONTOS]
+
+def vm_et(monto):
+    """Nombre del monto como lo ve el Admin (110, 341, 572...). En la base se guardan las claves internas."""
+    return VM_ETIQ.get(str(monto), str(monto))
+
 VM_ALIAS = {"110": "100", "341": "310", "572": "520", "1166": "1060", "2398": "2180", "6160": "5600",
             "1": "100", "3": "310", "5": "520", "10": "1060", "20": "2180", "50": "5600"}
 
@@ -3108,7 +3115,7 @@ def vm_texto_historial(id_jugador, monto, filas, ahora=None):
     for f in sorted(obs, key=_dt_fila, reverse=True):
         ultimo.setdefault(str(f.get("monto")), f)
     if ultimo:
-        partes = [f"{m} {'✅' if ultimo[m]['promo'] else '❌'} {_fmt(_dt_fila(ultimo[m]), hora=False)}"
+        partes = [f"{vm_et(m)} {'✅' if ultimo[m]['promo'] else '❌'} {_fmt(_dt_fila(ultimo[m]), hora=False)}"
                   for m in VM_MONTOS if m in ultimo]
         lineas.append("Promo por monto: " + " | ".join(partes))
     del_monto = [f for f in obs if str(f.get("monto")) == monto]
@@ -3121,20 +3128,20 @@ def vm_texto_historial(id_jugador, monto, filas, ahora=None):
         dias = _dias_entre(dt, ahora)
         mes = _mismo_mes(dt, ahora)
         aviso = "⚠️ " if (mes or dias <= 30) else ""
-        lineas.append(f"{aviso}Promo {monto} {que} el {_fmt(dt, hora=False)} (hace {dias} dias, {'mismo mes' if mes else 'otro mes'})")
+        lineas.append(f"{aviso}Promo {vm_et(monto)} {que} el {_fmt(dt, hora=False)} (hace {dias} dias, {'mismo mes' if mes else 'otro mes'})")
     if not usada and not sin:
-        lineas.append(f"Promo {monto}: sin datos todavia.")
+        lineas.append(f"Promo {vm_et(monto)}: sin datos todavia.")
     ventas = [f for f in filas if f.get("metodo") != "pagostore_sin_promo"]
     if ventas:
         f = max(ventas, key=lambda x: _dt_fila(x) or ahora)
-        lineas.append(f"Ultima venta: {_fmt(_dt_fila(f))} | {f.get('monto')} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}")
+        lineas.append(f"Ultima venta: {_fmt(_dt_fila(f))} | {vm_et(f.get('monto'))} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}")
     return "\n".join(lineas)
 
 def vm_linea(f):
     promo = "" if f.get("promo") is None else (" | promo ✅" if f["promo"] else " | sin promo ❌")
     pin = f" | pin {pin_corto(f['pin'])}" if f.get("pin") else ""
     nota = f" | {f['nota']}" if f.get("nota") else ""
-    return (f"{_fmt(_dt_fila(f))} | {f.get('monto')} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}"
+    return (f"{_fmt(_dt_fila(f))} | {vm_et(f.get('monto'))} | {VM_NOMBRES.get(f.get('metodo'), f.get('metodo'))}"
             f"{promo}{pin}{nota} | #{f.get('id')}")
 
 # ---------- analisis de la promo ----------
@@ -3179,7 +3186,7 @@ def promo_texto(filas):
         mes = "mes nuevo" if c["mes_nuevo"] else "mismo mes"
         if c["mes_nuevo"] != c["mes_nuevo_rd"]:
             mes += f" (en hora RD: {'mes nuevo' if c['mes_nuevo_rd'] else 'mismo mes'})"
-        return (f"ID {c['id']} | {c['monto']}: {'usada' if c['antes_uso'] else 'sin promo'} {_fmt(c['antes'])} "
+        return (f"ID {c['id']} | {vm_et(c['monto'])}: {'usada' if c['antes_uso'] else 'sin promo'} {_fmt(c['antes'])} "
                 f"(RD {_fmt(c['antes'], TZ_RD)}) -> volvio {_fmt(c['despues'])} (RD {_fmt(c['despues'], TZ_RD)}) "
                 f"= {c['dias']:g} dias, {mes}")
     txt = (cab + f"\n{len(casos)} casos: volvio en mes nuevo {x} veces; volvio dentro del mismo mes {y} veces; "
@@ -3233,7 +3240,7 @@ def vm_csv(filas):
         dt = _dt_fila(f)
         promo = "" if f.get("promo") is None else ("si" if f["promo"] else "no")
         w.writerow([dt.astimezone(TZ_EC).strftime("%Y-%m-%d %H:%M") if dt else "", f.get("id_jugador") or "",
-                    f.get("monto") or "", VM_NOMBRES.get(f.get("metodo"), f.get("metodo") or ""), promo,
+                    vm_et(f.get("monto")) if f.get("monto") else "", VM_NOMBRES.get(f.get("metodo"), f.get("metodo") or ""), promo,
                     str(f.get("pin") or "")[-4:], f.get("nota") or "", f.get("orden") or ""])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
@@ -3250,7 +3257,7 @@ def vm_resumen(filas, titulo):
         t += f" + {obs_no} revisiones sin promo"
     if por_met:
         t += "\nPor metodo: " + ", ".join(f"{k} {v}" for k, v in sorted(por_met.items(), key=lambda x: -x[1]))
-        t += "\nPor monto: " + ", ".join(f"{m}: {por_monto[m]}" for m in VM_MONTOS + sorted(set(por_monto) - set(VM_MONTOS)) if m in por_monto)
+        t += "\nPor monto: " + ", ".join(f"{vm_et(m)}: {por_monto[m]}" for m in VM_MONTOS + sorted(set(por_monto) - set(VM_MONTOS)) if m in por_monto)
     return t
 
 def vm_reporte(chat_id, args):
@@ -3274,7 +3281,7 @@ def vm_teclado(sin_pagostore=False, sin_pin=False):
     return botones(ops)
 
 def vm_texto_stock(cuenta):
-    return " | ".join(f"{m}: {cuenta.get(m, 0)}" for m in VM_MONTOS)
+    return " | ".join(f"{vm_et(m)}: {cuenta.get(m, 0)}" for m in VM_MONTOS)
 
 def vm_registrar(chat_id, sesion, boton):
     vm = sesion["vm"]
@@ -3283,7 +3290,7 @@ def vm_registrar(chat_id, sesion, boton):
     if metodo == "pagostore_sin_promo":
         vm_guardar(orden, idj, monto, metodo, promo=False)
         vm["sin_pagostore"] = True
-        enviar(chat_id, f"Anotado: {monto} sin promo para {idj}. Con que lo recargaste?",
+        enviar(chat_id, f"Anotado: {vm_et(monto)} sin promo para {idj}. Con que lo recargaste?",
                vm_teclado(True, vm.get("sin_pin", False)))
         return {"status": "ok"}
     pin = None
@@ -3291,7 +3298,7 @@ def vm_registrar(chat_id, sesion, boton):
         fila_pin = pin_tomar(monto, idj)
         if not fila_pin:
             vm["sin_pin"] = True
-            enviar(chat_id, f"No hay pines de {monto} en stock. Elige otro metodo:",
+            enviar(chat_id, f"No hay pines de {vm_et(monto)} en stock. Elige otro metodo:",
                    vm_teclado(vm.get("sin_pagostore", False), True))
             return {"status": "ok"}
         pin = fila_pin["pin"]
@@ -3302,49 +3309,66 @@ def vm_registrar(chat_id, sesion, boton):
         enviar_pin(chat_id, pin)
     sesion["paso"] = "vm_nota"
     sesion["vm"] = {"venta_id": ref}
-    enviar(chat_id, f"✅ Registrado #{ref}: {idj} | {monto} | {VM_NOMBRES[metodo]}. "
+    enviar(chat_id, f"✅ Registrado #{ref}: {idj} | {vm_et(monto)} | {VM_NOMBRES[metodo]}. "
                     f"Escribe una nota (cliente, precio) o toca Listo.", botones([VM_LISTO]))
     if pin:
         try:
             quedan = pines_contar().get(monto, 0)
             if quedan <= PIN_ALERTA:
-                enviar(chat_id, f"⚠️ Quedan {quedan} pines de {monto}. Carga mas con /cargarpines {monto}")
+                enviar(chat_id, f"⚠️ Quedan {quedan} pines de {vm_et(monto)}. Carga mas con /cargarpines {vm_et(monto)}")
         except Exception:
             pass
     return {"status": "ok"}
 
 def vm_cmd_v(chat_id, partes):
+    if len(partes) == 1:   # /v solo: primero el monto con botones, luego el ID
+        sesiones[chat_id]["paso"] = "vm_v_monto"
+        sesiones[chat_id].pop("vm_v_id", None)
+        enviar(chat_id, "Elige el monto:", botones(VM_BOTONES_MONTO))
+        return {"status": "ok"}
+    if len(partes) == 2 and vm_id_valido(partes[1]):   # /v <ID>: falta el monto
+        sesiones[chat_id]["paso"] = "vm_v_monto"
+        sesiones[chat_id]["vm_v_id"] = partes[1]
+        enviar(chat_id, f"ID {partes[1]}. Elige el monto:", botones(VM_BOTONES_MONTO))
+        return {"status": "ok"}
     if len(partes) < 3 or not vm_id_valido(partes[1]) or not vm_monto(partes[2]):
-        enviar(chat_id, "Uso: /v <ID> <monto>\nEj: /v 123456789 520\nMontos: 100 310 520 1060 2180 5600\n"
+        enviar(chat_id, "Uso: /v (y eliges el monto) o /v <ID> <monto>\nEj: /v 123456789 572\nMontos: 110 341 572 1166 2398 6160\n"
                         "(ID: solo numeros, 6 a 13 cifras)")
         return {"status": "ok"}
-    idj, monto = partes[1], vm_monto(partes[2])
+    return vm_iniciar_venta(chat_id, partes[1], vm_monto(partes[2]))
+
+def vm_iniciar_venta(chat_id, idj, monto):
     filas = vm_listar(f"&id_jugador=eq.{idj}", limite=200)
     sesiones[chat_id]["paso"] = "vm_metodo"
+    sesiones[chat_id].pop("vm_v_id", None)
     sesiones[chat_id]["vm"] = {"id": idj, "monto": monto, "orden": uuid.uuid4().hex[:8]}
-    enviar(chat_id, f"ID {idj} | {monto} 💎 (" + "$" + f"{VM_DOLARES[monto]})\n{vm_texto_historial(idj, monto, filas)}\n\nComo salio?",
+    enviar(chat_id, f"ID {idj} | {vm_et(monto)} 💎 (" + "$" + f"{VM_DOLARES[monto]})\n{vm_texto_historial(idj, monto, filas)}\n\nComo salio?",
            vm_teclado())
+    return {"status": "ok"}
+
+def vm_pedir_pines(chat_id, monto, aviso=""):
+    sesiones[chat_id]["paso"] = "vm_pines"
+    sesiones[chat_id]["vm_pines_monto"] = monto
+    enviar(chat_id, aviso + f"Pega los pines de {vm_et(monto)} (puedes pegar varios, uno por línea)", teclado_menu())
     return {"status": "ok"}
 
 def vm_cmd_pines(chat_id, monto, texto):
     pines = extraer_pines(texto)
     if not pines:
-        sesiones[chat_id]["paso"] = "vm_pines"
-        sesiones[chat_id]["vm_pines_monto"] = monto
-        enviar(chat_id, f"Pega los pines de {monto} (uno por linea):", teclado_menu())
-        return {"status": "ok"}
+        return vm_pedir_pines(chat_id, monto)
     agregados, dup = pines_cargar(monto, pines)
     sesiones[chat_id]["paso"] = "menu"
     sesiones[chat_id].pop("vm_pines_monto", None)
     stock = pines_contar().get(monto, 0)
-    enviar(chat_id, f"Pines {monto}: {agregados} agregados, {dup} repetidos (ya estaban). Stock de {monto}: {stock}")
+    enviar(chat_id, f"Pines {vm_et(monto)}: {agregados} agregados, {dup} repetidos (ya estaban). Stock de {vm_et(monto)}: {stock}",
+           QUITAR_TECLADO)
     return {"status": "ok"}
 
 def _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
     partes = texto.split()
     cmd = partes[0].lower() if partes and texto.startswith("/") else ""
     es_cmd = cmd in VM_CMDS or (cmd == "/reporte" and len(partes) > 1)
-    if not es_cmd and paso not in ("vm_metodo", "vm_nota", "vm_pines"):
+    if not es_cmd and paso not in ("vm_metodo", "vm_nota", "vm_pines", "vm_pines_monto", "vm_v_monto", "vm_v_id"):
         return None
     if not es_admin:
         if es_cmd:
@@ -3364,9 +3388,13 @@ def _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
             enviar(chat_id, f"Historial {partes[1]} (lo mas nuevo primero):\n" + "\n".join(vm_linea(f) for f in filas))
         return {"status": "ok"}
     if cmd == "/cargarpines":
-        monto = vm_monto(partes[1]) if len(partes) > 1 else None
+        if len(partes) == 1:   # /cargarpines solo: elegir el monto con botones
+            sesiones[chat_id]["paso"] = "vm_pines_monto"
+            enviar(chat_id, "De que monto son los pines?", botones(VM_BOTONES_MONTO))
+            return {"status": "ok"}
+        monto = vm_monto(partes[1])
         if not monto:
-            enviar(chat_id, "Uso: /cargarpines <monto> y luego los pines\nEj: /cargarpines 520")
+            enviar(chat_id, "Monto no valido. Usa /cargarpines y elige el monto, o /cargarpines 572")
             return {"status": "ok"}
         return vm_cmd_pines(chat_id, monto, texto.split(None, 2)[2] if len(partes) > 2 else "")
     if cmd == "/stock":
@@ -3375,7 +3403,7 @@ def _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
         monto = vm_monto(partes[1]) if len(partes) > 1 else None
         if monto:
             lista = pines_disponibles(monto, limite=50)
-            msg += f"\n\n{monto} (orden de salida): " + (", ".join(pin_corto(p["pin"]) for p in lista) or "ninguno")
+            msg += f"\n\n{vm_et(monto)} (orden de salida): " + (", ".join(pin_corto(p["pin"]) for p in lista) or "ninguno")
         enviar(chat_id, msg)
         return {"status": "ok"}
     if cmd == "/quitarpin":
@@ -3401,7 +3429,33 @@ def _webhook_vm(chat_id, texto, sesion, paso, usuario, es_admin):
         enviar(chat_id, promo_texto(filas))
         return {"status": "ok"}
     if paso == "vm_pines":
-        return vm_cmd_pines(chat_id, sesion.get("vm_pines_monto"), texto)
+        monto = sesion.get("vm_pines_monto")
+        if not extraer_pines(texto):
+            return vm_pedir_pines(chat_id, monto, "No encontre ningun pin valido.\n")
+        return vm_cmd_pines(chat_id, monto, texto)
+    if paso == "vm_pines_monto":
+        monto = vm_monto(texto)
+        if not monto:
+            enviar(chat_id, "Elige un monto de los botones.", botones(VM_BOTONES_MONTO))
+            return {"status": "ok"}
+        return vm_pedir_pines(chat_id, monto)
+    if paso == "vm_v_monto":
+        monto = vm_monto(texto)
+        if not monto:
+            enviar(chat_id, "Elige un monto de los botones.", botones(VM_BOTONES_MONTO))
+            return {"status": "ok"}
+        idj = sesion.get("vm_v_id")
+        if idj:
+            return vm_iniciar_venta(chat_id, idj, monto)
+        sesion["vm_v_monto"] = monto
+        sesion["paso"] = "vm_v_id"
+        enviar(chat_id, f"Monto {vm_et(monto)}. Escribe el ID del jugador:", teclado_menu())
+        return {"status": "ok"}
+    if paso == "vm_v_id":
+        if not vm_id_valido(texto):
+            enviar(chat_id, "ID no valido. Escribe el ID del jugador (solo numeros, 6 a 13 cifras):", teclado_menu())
+            return {"status": "ok"}
+        return vm_iniciar_venta(chat_id, texto.strip(), sesion.get("vm_v_monto"))
     if paso == "vm_metodo":
         vm = sesion.get("vm") or {}
         permitidos = [k for k in VM_METODOS if not (vm.get("sin_pagostore") and k.startswith("PagoStore"))
