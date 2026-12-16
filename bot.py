@@ -373,6 +373,7 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
             f"TCG RG:\n/tcgrg - Recarga TCG RG Free Fire\n"
             f"/tcgrgsaldo - Saldo TCG RG\n/tcgrgestado <pedido> - Estado de pedido TCG RG\n\n"
             f"Blood Strike:\n/bloodstrike - Recarga Blood Strike (/bs)\n/bscatalogo - Paquetes y ganancia\n\n"
+            f"Robux:\n/robux - Recarga Robux (18+)\n/robuxcatalogo - Paquetes 18+ y ganancia\n\n"
             f"Ventas manuales:\n/v <ID> <monto> - Registrar venta\n/historial <ID> - Historial de un ID\n"
             f"/cargarpines <monto> - Cargar pines\n/stock - Pines disponibles\n/quitarpin <pin> - Anular pin\n"
             f"/nota <ref> <texto> - Nota a una venta\n/reportecsv - Excel del mes (/reporte dias 7)\n"
@@ -389,6 +390,8 @@ def menu_principal(chat_id, usuario, saldo, es_admin=False, perfil=None):
                 extra += "\n/tcgrg - Recarga TCG RG Free Fire\n/tcgrgestado <pedido> - Estado de pedido TCG RG"
             if not BS_SOLO_ADMIN:
                 extra += "\n/bloodstrike - Recarga Blood Strike"
+            if not RBX_SOLO_ADMIN:
+                extra += "\n/robux - Recarga Robux"
         enviar(chat_id,
             f"Bienvenido {usuario}\nTu saldo: ${saldo}\n\n/recargar - Nueva recarga\n/saldo - Ver mi saldo\n"
             f"/reporte - Mis recargas de hoy{extra}\n\n/menu - Volver a este menu\n/salir - Cerrar sesion", QUITAR_TECLADO)
@@ -732,6 +735,9 @@ def webhook():
         sesiones[chat_id]["paso"] = "menu"
         return {"status": "ok"}
 
+    r = webhook_rbx(chat_id, texto, sesion, paso, usuario, es_admin)
+    if r is not None:
+        return r
     r = webhook_bs(chat_id, texto, sesion, paso, usuario, es_admin)
     if r is not None:
         return r
@@ -976,7 +982,9 @@ def c1_productos_con_precio():
         })
     return productos
 
-_C1_CLAVES_ID = ("player_id", "playerid", "user_id", "userid", "uid", "id", "game_id", "gameid", "account_id", "id_jugador")
+# v15: se agregan las claves de nombre de usuario (Roblox). Solo cuentan si el producto declara esa clave.
+_C1_CLAVES_ID = ("player_id", "playerid", "user_id", "userid", "uid", "id", "game_id", "gameid", "account_id", "id_jugador",
+                 "username", "user_name", "usuario", "roblox_username")
 
 def c1_target(p, id_jugador, region=None):
     """(target_payload, campos_que_faltan). Lee target_schema del producto; no inventa campos."""
@@ -2305,6 +2313,606 @@ def vigilar_fila_bs(fila):
 
 
 # =====================================================================
+# ===== v15: Robux por usuario (Central One), SOLO version 18+ =====
+# Env: C1_API_KEY (la misma), RBX_IDS (JSON {"100": "<uuid>", ...}), RBX_SOLO_ADMIN=1 (solo Admin).
+# Solo locales + Admin (igual que Blood Strike). Precio de venta: $1 por cada 100 Robux.
+# =====================================================================
+RBX_SOLO_ADMIN = os.environ.get("RBX_SOLO_ADMIN", "0") == "1"
+RBX_PREFIJO = "[RBX] "
+RBX_NOMBRE = "Robux"
+RBX_TIPO = "rbx"                     # pendientes_tcg.tipo (NO 'roblox', que es de las filas viejas de LioGames)
+RBX_CMD = ("/robux",)
+RBX_CATALOGO = ("/robuxcatalogo",)
+RBX_PAQUETES = [100, 200, 500, 1000, 2000, 5000]   # 5000 solo si existe en el catalogo
+# Costos de la tarjeta del portal (18+, 2026-12-16), solo de respaldo si el producto no trae precio
+RBX_COSTOS = {"100": "0.8189", "200": "1.6006", "500": "3.9241", "1000": "7.7871", "2000": "15.6333"}
+RBX_EXCLUIR = re.compile(r"\b(gift\s*card|giftcard|card|tarjeta|pin|pins|code|codigo|código|voucher|premium|plus|"
+                         r"game\s*pass|gamepass|login)\b", re.I)
+_RBX_U18 = re.compile(r"(?<![a-z0-9])u\s*-?\s*18(?![0-9+])|under\s*18|menor(?:es)?\s*(?:de\s*)?18|<\s*18", re.I)
+_RBX_18 = re.compile(r"(?<![a-z0-9u.\-])18\s*\+|(?<![a-z0-9])18\s*plus\b|\+\s*18(?![0-9])", re.I)
+_RBX_CLAVES_USUARIO = ("username", "user_name", "usuario", "usuario_roblox", "roblox_username", "roblox_user",
+                       "nombre_usuario", "nombre_de_usuario", "player_id", "user_id", "userid", "uid", "id", "account")
+_RBX_2FA = re.compile(r"2\s*fa|two[\s_-]*factor|2[\s_-]*step|dos[\s_-]*pasos|2[\s_-]*pasos|verificacion|verification|authenticator", re.I)
+_RBX_SI = re.compile(r"^\s*(s[ií]|yes|true|on|1|activ\w*|enabled|y)\b", re.I)
+_RBX_NO = re.compile(r"^\s*(no|false|off|0|inactiv\w*|disabled)\b", re.I)
+
+def rbx_precio(n):
+    return float(Decimal(int(n)) / Decimal(100))
+
+def rbx_activo_para(usuario, es_admin):
+    """Admin siempre; locales (no clientes) salvo RBX_SOLO_ADMIN=1."""
+    if es_admin:
+        return True
+    return not RBX_SOLO_ADMIN and perfil_usuario(usuario) == PERFIL_LOCAL
+
+def _rbx_ids_env():
+    try:
+        d = json.loads(os.environ.get("RBX_IDS") or "{}")
+        return {str(k).strip(): str(v) for k, v in d.items() if v}
+    except Exception:
+        print("[RBX] RBX_IDS no es un JSON valido; se ignora", flush=True)
+        return {}
+
+def _rbx_texto(it):
+    return " ".join(str(it.get(k) or "") for k in ("name", "product_family_name", "product_family_id", "sku"))
+
+def _rbx_es_robux(it):
+    """Producto de Robux por usuario (recarga directa al nombre de usuario), sin mirar la edad."""
+    t = _rbx_texto(it)
+    if "robux" not in t.lower() and "roblox" not in t.lower():
+        return False
+    if not it.get("requires_target"):
+        return False   # gift card / PIN: no es por usuario
+    if RBX_EXCLUIR.search(str(it.get("name") or "")):
+        return False
+    return True
+
+def rbx_etiqueta_edad(it):
+    """'18+' | 'u18' | 'ambas' | None. Mira nombre, familia y SKU."""
+    t = _rbx_texto(it)
+    u18 = bool(_RBX_U18.search(t))
+    mas = bool(_RBX_18.search(_RBX_U18.sub(" ", t)))
+    if u18 and mas:
+        return "ambas"
+    if u18:
+        return "u18"
+    if mas:
+        return "18+"
+    return None
+
+def _rbx_cantidades(it):
+    t = _RBX_18.sub(" ", _RBX_U18.sub(" ", str(it.get("name") or "")))
+    t = re.sub(r"(?<=\d)[,.\s](?=\d{3}\b)", "", t)
+    return {int(x) for x in re.findall(r"\d+", t)}
+
+def _rbx_precio_num(it):
+    try:
+        return Decimal(str(it.get("reseller_price")))
+    except Exception:
+        return None
+
+_rbx_ambiguos = {}      # clave -> [items] empatados en el precio mas bajo
+_rbx_sin_etiqueta = {}  # clave -> [items] de Robux con esa cantidad pero sin 18+ ni U18
+_rbx_opciones = {}      # clave -> texto de la eleccion entre varios 18+ (el mas barato)
+
+def rbx_emparejar(items, paquetes=None):
+    """clave -> item 18+. RBX_IDS manda (pero nunca un U18). Si hay varios 18+ se toma el mas barato."""
+    por_id = {str(it.get("product_id")): it for it in (items or [])}
+    fijos = _rbx_ids_env()
+    robux = [it for it in (items or []) if _rbx_es_robux(it)]
+    res = {}
+    for n in (paquetes or RBX_PAQUETES):
+        clave = str(n)
+        mismos = [it for it in robux if int(n) in _rbx_cantidades(it)]
+        sin = [it for it in mismos if rbx_etiqueta_edad(it) is None]
+        if sin:
+            _rbx_sin_etiqueta[clave] = sin
+        if clave in fijos:
+            it = por_id.get(fijos[clave])
+            if it is not None and rbx_etiqueta_edad(it) in ("u18", "ambas"):
+                print(f"[RBX] RBX_IDS {clave} apunta a un producto U18; se ignora", flush=True)
+                continue
+            res[clave] = it or {"product_id": fijos[clave]}
+            continue
+        hits = [it for it in mismos if rbx_etiqueta_edad(it) == "18+"]
+        if len(hits) == 1:
+            res[clave] = hits[0]
+        elif len(hits) > 1:
+            con_precio = [it for it in hits if _rbx_precio_num(it) is not None]
+            if len(con_precio) == len(hits):
+                minimo = min(_rbx_precio_num(it) for it in hits)
+                baratos = [it for it in hits if _rbx_precio_num(it) == minimo]
+                if len(baratos) == 1:
+                    res[clave] = baratos[0]
+                    _rbx_opciones[clave] = (f"{len(hits)} productos 18+: se usa el mas barato "
+                                            f"({baratos[0].get('name')} ${minimo})")
+                    continue
+                _rbx_ambiguos[clave] = baratos
+            else:
+                _rbx_ambiguos[clave] = hits
+            print(f"[RBX] paquete {clave}: varios productos 18+ sin poder elegir; fija RBX_IDS", flush=True)
+    return res
+
+# ---- datos del pedido: usuario de Roblox + verificacion en 2 pasos = si ----
+def _rbx_schema(p):
+    schema = list(p.get("target_schema") or [])
+    if not schema:
+        schema = [{"key": k, "type": "text"} for k in (p.get("target_fields") or [])]
+    return schema
+
+def _rbx_es_2fa(f):
+    return bool(_RBX_2FA.search(f"{f.get('key', '')} {f.get('label', '')}"))
+
+def _rbx_opcion_si(ops):
+    si = [o for o in ops if _RBX_SI.search(str(o.get("label") or "")) or _RBX_SI.search(str(o.get("value") or ""))]
+    si = [o for o in si if not _RBX_NO.search(str(o.get("label") or ""))]
+    return si[0] if len(si) == 1 else None
+
+def _rbx_opcion_barata(ops):
+    """Opcion de entrega mas barata, solo si cada opcion trae un precio en el catalogo."""
+    precios = []
+    for o in ops:
+        pr = None
+        for k in ("price", "reseller_price", "cost", "amount"):
+            if o.get(k) not in (None, ""):
+                try:
+                    pr = Decimal(str(o[k]))
+                except Exception:
+                    pr = None
+                break
+        if pr is None:
+            return None
+        precios.append((pr, o))
+    if not precios:
+        return None
+    minimo = min(p for p, _ in precios)
+    baratas = [o for p, o in precios if p == minimo]
+    return baratas[0] if len(baratas) == 1 else None
+
+def rbx_target(p, usuario_roblox):
+    """(target_payload, campos_que_faltan). Lee target_schema; no inventa campos."""
+    schema = _rbx_schema(p)
+    if not schema:
+        if p.get("requires_target") is False:
+            return None, ["el producto no pide usuario (parece gift card)"]
+        return None, ["catalogo sin campos del producto"]
+    payload, faltan = {}, []
+    textos = [f for f in schema if str(f.get("type") or "text").lower() != "select"]
+    for f in schema:
+        key = str(f.get("key") or "")
+        tipo = str(f.get("type") or "text").lower()
+        ops = f.get("options") or []
+        etiqueta = f.get("label") or key
+        if tipo == "select":
+            if _rbx_es_2fa(f):
+                o = _rbx_opcion_si(ops)
+                if o is not None:
+                    payload[key] = o.get("value")
+                else:
+                    faltan.append(f"{etiqueta} (no encuentro la opcion 'Si')")
+                continue
+            if len(ops) == 1:
+                payload[key] = ops[0].get("value")
+                continue
+            o = _rbx_opcion_barata(ops)
+            if o is not None:
+                payload[key] = o.get("value")
+                continue
+            faltan.append(f"{etiqueta} (varias opciones; no se cual es la mas barata)")
+        else:
+            claves = [_norm_clave(k) for k in _RBX_CLAVES_USUARIO]
+            if _norm_clave(key) in claves or re.search(r"usuario|username|user\s*name", str(f.get("label") or ""), re.I) \
+                    or len(textos) == 1:
+                if any(payload.get(str(t.get("key"))) is not None for t in textos if t is not f):
+                    faltan.append(etiqueta)   # ya hay otro campo de texto usado como usuario
+                else:
+                    payload[key] = usuario_roblox
+            else:
+                faltan.append(etiqueta)
+    return payload, faltan
+
+def rbx_usuario_valido(texto):
+    """Nombre de usuario de Roblox: 3 a 20 letras, numeros o _ . Devuelve el usuario limpio o None."""
+    t = str(texto or "").strip()
+    if t.startswith("@"):
+        t = t[1:]
+    return t if re.fullmatch(r"[A-Za-z0-9_]{3,20}", t) else None
+
+def _rbx_costo(clave, it):
+    costo = RBX_COSTOS.get(clave)
+    pr = _rbx_precio_num(it) if it else None
+    if pr is not None:
+        costo = str(pr)
+    return costo
+
+def avisar_rbx_bloqueado(clave, costo, precio):
+    k = ("RBX", clave, str(costo))
+    print(f"[RBX] {clave} Robux BLOQUEADO: costo ${costo} >= venta ${precio:.2f}", flush=True)
+    if k in _avisos_perdida:
+        return
+    _avisos_perdida.add(k)
+    _avisar_admin(f"⚠️ {RBX_NOMBRE}: el paquete {clave} Robux quedo BLOQUEADO porque el costo del mayorista "
+                  f"(${costo}) es igual o mayor que tu precio de venta (${precio:.2f}).")
+
+def rbx_productos_con_precio():
+    mapa = rbx_emparejar(c1_catalogo())
+    productos = []
+    for n in RBX_PAQUETES:
+        clave = str(n)
+        it = mapa.get(clave)
+        if not it or not it.get("product_id") or it.get("in_stock") is False:
+            continue
+        costo = _rbx_costo(clave, it)
+        precio = rbx_precio(n)
+        if costo is not None and Decimal(str(costo)) >= Decimal(str(precio)):
+            avisar_rbx_bloqueado(clave, costo, precio)
+            continue
+        productos.append({
+            "clave": clave, "corto": f"{clave} Robux", "nombre": f"{RBX_NOMBRE} {clave} (18+)",
+            "costo": costo, "precio": precio, "product_id": str(it["product_id"]),
+            "requires_target": it.get("requires_target", True),
+            "target_schema": it.get("target_schema") or [], "target_fields": it.get("target_fields") or [],
+        })
+    return productos
+
+def rbx_etiqueta(p):
+    return f"{p['corto']} ${p['precio']:.2f}"
+
+def rbx_teclado(productos):
+    filas, fila = [], []
+    for p in productos:
+        fila.append({"text": rbx_etiqueta(p)})
+        if len(fila) == 2:
+            filas.append(fila); fila = []
+    if fila:
+        filas.append(fila)
+    filas.append([{"text": MENU_BTN}])
+    return {"keyboard": filas, "resize_keyboard": True, "one_time_keyboard": True}
+
+def ref_rbx(pedido, es_admin=False):
+    return str(pedido if pedido is not None else "") if es_admin else ref_cliente(pedido)
+
+def rbx_error_texto(code, es_admin, resp):
+    txt = "Sin stock por ahora, intenta mas tarde." if code == "insufficient_stock" else "No se pudo procesar la recarga."
+    if es_admin:
+        txt += f" (detalle: {c1_error(resp)[1]})"
+    return txt
+
+RBX_PEDIR_USUARIO = ("Escribe el nombre de USUARIO de Roblox (el de la cuenta, no el nombre visible).\n"
+                     "La cuenta debe tener la verificacion en 2 pasos activa.")
+
+def webhook_rbx(chat_id, texto, sesion, paso, usuario, es_admin):
+    """Devuelve la respuesta si el mensaje es de Robux, o None para seguir con los demas."""
+    partes = texto.split()
+    cmd = partes[0] if partes else ""
+    if not (cmd in RBX_CMD + RBX_CATALOGO or paso.startswith("rbx_")):
+        return None
+    if not rbx_activo_para(usuario, es_admin):
+        return no_disponible(chat_id, usuario, es_admin)
+    if not C1_API_KEY:
+        enviar(chat_id, f"{RBX_NOMBRE} no esta disponible por ahora." + (" (falta C1_API_KEY en Render)" if es_admin else ""))
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    if cmd in RBX_CMD:
+        _rbx_ambiguos.clear(); _rbx_sin_etiqueta.clear(); _rbx_opciones.clear()
+        productos = rbx_productos_con_precio()
+        if not productos:
+            enviar(chat_id, f"{RBX_NOMBRE} no esta disponible por ahora." + (" Revisa con /robuxcatalogo o fija RBX_IDS en Render." if es_admin else ""))
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        sesiones[chat_id]["rbx_productos"] = productos
+        sesiones[chat_id]["paso"] = "rbx_elegir"
+        enviar(chat_id, f"{RBX_NOMBRE}\nElige el paquete en los botones de abajo:", rbx_teclado(productos))
+        return {"status": "ok"}
+
+    if cmd in RBX_CATALOGO:
+        if not es_admin:
+            return no_disponible(chat_id, usuario, es_admin)
+        return rbx_mostrar_catalogo(chat_id)
+
+    if paso == "rbx_elegir":
+        productos = sesion.get("rbx_productos", [])
+        producto = next((p for p in productos if rbx_etiqueta(p) == texto), None)
+        if not producto:
+            enviar(chat_id, "Elige una opcion valida.", rbx_teclado(productos))
+            return {"status": "ok"}
+        if cobra_saldo(usuario, es_admin):
+            u = sb_get_usuario(usuario)
+            if float(u["saldo"]) <= 0 or producto["precio"] > float(u["saldo"]):
+                enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+                sesiones[chat_id]["paso"] = "menu"
+                return {"status": "ok"}
+        _, faltan = rbx_target(producto, "usuario")
+        if faltan:
+            enviar(chat_id, f"Este paquete pide datos que el bot no maneja ({', '.join(map(str, faltan))}). Avisa al admin.")
+            if not es_admin:
+                _avisar_admin_cli("rbx_datos", f"⚠️ {RBX_NOMBRE}: {producto['corto']} pide datos extra en el catalogo: {', '.join(map(str, faltan))}.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        sesiones[chat_id]["rbx_producto"] = producto
+        sesiones[chat_id]["paso"] = "rbx_pedir_usuario"
+        enviar(chat_id, f"{(RBX_PREFIJO if es_admin else '')}{producto['corto']} ${producto['precio']:.2f}\n\n{RBX_PEDIR_USUARIO}", teclado_menu())
+        return {"status": "ok"}
+
+    if paso == "rbx_pedir_usuario":
+        p = sesion["rbx_producto"]
+        u_rbx = rbx_usuario_valido(texto)
+        if not u_rbx:
+            enviar(chat_id, "Ese usuario no parece valido. El usuario de Roblox tiene de 3 a 20 letras, numeros o _ , sin espacios.\n\n"
+                            + RBX_PEDIR_USUARIO, teclado_menu())
+            return {"status": "ok"}
+        payload, _ = rbx_target(p, u_rbx)
+        estado, nombre = c1_validar(p, payload) if payload is not None else (None, None)
+        if estado == "valid" and nombre:
+            linea = f"Nombre visible (verificar): {nombre}"
+        elif estado == "invalid":
+            linea = "⚠️ Este usuario parece NO existir. Si confirmas, la recarga fallara y se te devuelve el saldo."
+        else:
+            linea = "Nombre visible: no disponible"
+        sesiones[chat_id]["rbx_usuario"] = u_rbx
+        sesiones[chat_id]["rbx_nombre"] = nombre if estado == "valid" else None
+        sesiones[chat_id]["paso"] = "rbx_confirmar"
+        enviar(chat_id,
+            f"Confirma la recarga {RBX_NOMBRE}:\n\n"
+            f"Usuario de Roblox: {u_rbx}\n"
+            f"{linea}\n"
+            f"{p['corto']}\n"
+            f"${p['precio']:.2f}\n\n"
+            f"Confirmas?",
+            botones(["Confirmar", "Cancelar"]))
+        return {"status": "ok"}
+
+    if paso == "rbx_confirmar":
+        if texto != "Confirmar":
+            sesiones[chat_id]["paso"] = "menu"
+            enviar(chat_id, "Recarga cancelada.")
+            return {"status": "ok"}
+        sesiones[chat_id]["paso"] = "procesando"
+        with candado_usuario(usuario):
+            return confirmar_rbx(chat_id, usuario, es_admin, sesion)
+
+    return None
+
+def rbx_mostrar_catalogo(chat_id):
+    items = c1_catalogo(forzar=True)
+    if items is None:
+        enviar(chat_id, f"No se pudo leer el catalogo ({RBX_NOMBRE}).")
+        return {"status": "ok"}
+    rbx = [it for it in items if "robux" in _rbx_texto(it).lower() or "roblox" in _rbx_texto(it).lower()]
+    lineas = [f"{RBX_NOMBRE} en el catalogo ({len(rbx)}):"]
+    for it in rbx[:40]:
+        edad = rbx_etiqueta_edad(it) or "sin 18+/U18"
+        campos = [f"{f.get('key')}({f.get('type', 'text')})" for f in (it.get("target_schema") or [])] or (it.get("target_fields") or [])
+        lineas.append(f"- {it.get('name')} | {edad} | {it.get('region') or it.get('market')} | ${it.get('reseller_price')} | "
+                      f"{'stock' if it.get('in_stock') else 'agotado'} | {'por usuario' if it.get('requires_target') else 'sin datos (codigo)'} | "
+                      f"campos {campos or '-'}")
+    if len(rbx) > 40:
+        lineas.append(f"... y {len(rbx) - 40} mas")
+    enviar(chat_id, "\n".join(lineas)[:4000])
+    _rbx_ambiguos.clear(); _rbx_sin_etiqueta.clear(); _rbx_opciones.clear()
+    mapa = rbx_emparejar(items)
+    lineas = ["Paquetes del bot, solo 18+ (costo -> venta = ganancia):"]
+    for n in RBX_PAQUETES:
+        clave = str(n)
+        it = mapa.get(clave)
+        notas = []
+        if _rbx_sin_etiqueta.get(clave):
+            notas.append("sin etiqueta 18+/U18 (no se usa): " + " / ".join(
+                f"{x.get('name')} [{x.get('product_id')}]" for x in _rbx_sin_etiqueta[clave][:4]))
+        if not it:
+            amb = _rbx_ambiguos.get(clave)
+            txt = ("VARIOS 18+ posibles: " + " / ".join(f"{x.get('name')} [{x.get('product_id')}] ${x.get('reseller_price')}" for x in amb[:4])
+                   + ". Fija RBX_IDS.") if amb else "NO ENCONTRADO"
+            lineas.append(f"{clave} Robux: {txt}" + ("\n   " + "; ".join(notas) if notas else ""))
+            continue
+        costo = _rbx_costo(clave, it)
+        extra = ""
+        if it.get("in_stock") is False:
+            extra = " AGOTADO (oculto)"
+        _, faltan = rbx_target(dict(it, target_schema=it.get("target_schema") or [], target_fields=it.get("target_fields") or []), "usuario")
+        if faltan:
+            extra += f" ⚠️ pide: {', '.join(map(str, faltan))}"
+        if clave in _rbx_opciones:
+            notas.append(_rbx_opciones[clave])
+        gan = linea_ganancia(costo, rbx_precio(n)) if costo is not None else f"costo ? -> venta ${rbx_precio(n):.2f}"
+        lineas.append(f"{clave} Robux: {it.get('name', it.get('product_id'))} [{it.get('product_id')}]\n   " + gan + extra
+                      + ("\n   " + "; ".join(notas) if notas else ""))
+    enviar(chat_id, "\n".join(lineas)[:4000])
+    return {"status": "ok"}
+
+def confirmar_rbx(chat_id, usuario, es_admin, sesion):
+    p = sesion["rbx_producto"]
+    u_rbx = sesion["rbx_usuario"]
+    cobra = cobra_saldo(usuario, es_admin)
+    if cobra:
+        u = sb_get_usuario(usuario)
+        if float(u["saldo"]) <= 0 or p["precio"] > float(u["saldo"]):
+            enviar(chat_id, f"Saldo insuficiente. Tu saldo: ${u['saldo']}")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+        try:
+            nuevo = sb_descontar_saldo(usuario, p["precio"])
+        except Exception:
+            nuevo = None
+        if nuevo is None:
+            enviar(chat_id, "Saldo insuficiente o no se pudo cobrar. Recarga cancelada.")
+            sesiones[chat_id]["paso"] = "menu"
+            return {"status": "ok"}
+
+    def devolver():
+        if cobra:
+            try:
+                sb_recargar_saldo(usuario, p["precio"])
+            except Exception as e:
+                print(f"[RBX] FALLO la devolucion a {usuario} ${p['precio']}: {e}", flush=True)
+                _avisar_admin(f"Revisar: no se pudo devolver ${p['precio']:.2f} a {usuario} ({RBX_NOMBRE}).")
+
+    def saldo_restante():
+        return _saldo_de(usuario) if cobra else "-"
+
+    prod_reg = {"nombre": p["nombre"], "precio": p["precio"]}
+    idem = "rbx-" + uuid.uuid4().hex
+    ref_corta = idem[4:12]
+    payload, faltan = rbx_target(p, u_rbx)
+    if faltan:
+        devolver()
+        enviar(chat_id, f"Este paquete pide datos que el bot no maneja. No se cobro. Tu saldo restante: ${saldo_restante()}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+    enviar(chat_id, f"Procesando recarga {RBX_NOMBRE}...")
+    st, resp = c1_crear(p, payload, idem)
+
+    if st is None or st >= 500:
+        sb_guardar_recarga(usuario, f"{RBX_PREFIJO}{p['nombre']} (sin confirmar)", p["precio"], u_rbx, ref_corta, p["costo"])
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, ref_corta, prod_reg, cobra, u_rbx, RBX_TIPO)
+        sesiones[chat_id]["paso"] = "menu"
+        _avisar_admin(f"Revisar {RBX_NOMBRE}: sin respuesta al crear el pedido (ref {ref_corta}, nota {idem}). "
+                      f"{usuario} | {p['nombre']} | Usuario: {u_rbx}. Cobro retenido; el vigilante lo sigue.")
+        enviar(chat_id, f"Tu recarga esta en verificacion. Ref: {ref_corta}\nTu saldo restante: ${saldo_restante()}"
+                        + ("\nTe aviso por aqui cuando se confirme." if vigilado else ""))
+        return {"status": "ok"}
+
+    orden = c1_pedido(resp)
+    if st not in (200, 201) or not orden.get("id"):
+        devolver()
+        code = c1_error(resp)[0]
+        if code in ("insufficient_balance", "invalid_api_key", "insufficient_scope", "forbidden", "ip_not_allowed") or st in (401, 403):
+            _avisar_admin_cli(f"rbx_{code or st}", f"⚠️ {RBX_NOMBRE}: Central One rechazo el pedido ({code or st}: {c1_error(resp)[1]}).")
+        sesiones[chat_id]["paso"] = "menu"
+        enviar(chat_id, f"Error: {rbx_error_texto(code, es_admin, resp)}\nNo se cobro. Tu saldo restante: ${saldo_restante()}")
+        return {"status": "ok"}
+
+    oid = orden.get("id")
+    pedido = orden.get("reference_code") or oid
+    estado = c1_clasificar(orden)
+    intentos = 0
+    while estado in C1_PEND and intentos < 5:
+        time.sleep(3)
+        intentos += 1
+        try:
+            o2 = c1_consultar(oid)
+            if o2:
+                orden = o2
+                estado = c1_clasificar(o2) or estado
+                pedido = o2.get("reference_code") or pedido
+        except Exception:
+            pass
+
+    if estado in C1_FALLO:
+        devolver()
+        motivo = _neutro(c1_motivo(orden))
+        enviar(chat_id, f"Error: la recarga {RBX_NOMBRE} no se pudo completar.{(' ' + motivo) if motivo else ''}\n"
+                        f"No se cobro. Tu saldo restante: ${saldo_restante()}")
+        sesiones[chat_id]["paso"] = "menu"
+        return {"status": "ok"}
+
+    sb_guardar_recarga(usuario, f"{RBX_PREFIJO}{p['nombre']}" + (" (PARCIAL)" if estado in C1_PARCIAL else ""),
+                       p["precio"], u_rbx, pedido, p["costo"])
+    if estado in C1_EXITO:
+        enviar(chat_id,
+            f"Recarga {RBX_NOMBRE} exitosa!\n\n"
+            f"Usuario de Roblox: {u_rbx}\n"
+            f"{p['corto']}\n"
+            f"Pedido #: {ref_rbx(pedido, es_admin)}\n"
+            f"Tu saldo restante: ${saldo_restante()}\n"
+            f"Operador: {usuario}")
+    elif estado in C1_PARCIAL:
+        _rbx_aviso_parcial(chat_id, usuario, p["nombre"], u_rbx, pedido, saldo_restante())
+    else:
+        vigilado = sb_pend_crear(chat_id, usuario, None, None, idem, pedido, prod_reg, cobra, u_rbx, RBX_TIPO)
+        enviar(chat_id,
+            f"Tu recarga {RBX_NOMBRE} esta en proceso.\n\n"
+            f"{p['corto']} | Usuario: {u_rbx}\n"
+            f"Pedido #{ref_rbx(pedido, es_admin)}\n"
+            f"Tu saldo restante: ${saldo_restante()}" + ("\n\nTe aviso por aqui cuando termine." if vigilado else ""))
+    sesiones[chat_id]["paso"] = "menu"
+    return {"status": "ok"}
+
+def _rbx_aviso_parcial(chat_id, usuario, producto, u_rbx, pedido, saldo):
+    enviar(chat_id,
+        f"Tu recarga #{ref_cliente(pedido)} se entrego en parte.\n\n"
+        f"{producto} | Usuario: {u_rbx}\n"
+        f"No se devolvio saldo; el admin lo va a revisar.\n"
+        f"Tu saldo: ${saldo}")
+    _avisar_admin(f"Revisar {RBX_NOMBRE}: pedido #{pedido} entregado en parte (partially_completed).\n"
+                  f"Usuario: {usuario} | {producto} | Usuario Roblox: {u_rbx}. No se devolvio saldo.")
+
+def es_fila_rbx(fila):
+    return str(fila.get("tipo") or "") == RBX_TIPO or str(fila.get("client_ref") or "").startswith("rbx-")
+
+def vigilar_fila_rbx(fila):
+    """Vigilante de pedidos Robux: mismas reglas que Blood Strike, mensajes sin nombrar al mayorista."""
+    if not C1_API_KEY:
+        return _vencido_manual(fila, RBX_NOMBRE)
+    if not _c1_toca_revisar(fila):
+        return None
+    fid = fila["id"]
+    if not sb_pend_cambiar(fid, "pendiente", {"estado": "revisando", "revisado": ahora_utc().strftime("%Y-%m-%dT%H:%M:%SZ")}):
+        return None
+    idem, ref = fila.get("client_ref"), fila.get("pedido_ref")
+    sin_ref = ref == str(idem or "")[4:12]
+    orden = None
+    try:
+        if not sin_ref:
+            orden = c1_consultar(ref)
+        if not orden:
+            o = c1_buscar_por_nota(idem)
+            orden = (c1_consultar(o["id"]) or o) if o and o.get("id") else None
+    except Exception:
+        orden = None
+    estado = c1_clasificar(orden) if orden else ""
+    pedido = (orden or {}).get("reference_code") or ref
+    chat_id, usuario = fila["chat_id"], fila["usuario"]
+    monto = float(fila.get("monto") or 0)
+    linea = f"{fila['producto']} | Usuario: {fila.get('id_jugador')}"
+
+    if estado in C1_EXITO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "completado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RBX_PREFIJO}{fila['producto']}", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            enviar(chat_id, f"Recarga exitosa!\n\n{fila['producto']}\nUsuario: {fila.get('id_jugador')}\n"
+                            f"Pedido #: {ref_cliente(pedido)}\nTu saldo: ${saldo}")
+        return "completado"
+
+    if estado in C1_PARCIAL:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "parcial"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RBX_PREFIJO}{fila['producto']} (PARCIAL)", "pedido_id": pedido})
+            saldo = _saldo_de(usuario) if fila.get("cobrado") else "-"
+            _rbx_aviso_parcial(chat_id, usuario, fila["producto"], fila.get("id_jugador"), pedido, saldo)
+        return "parcial"
+
+    if estado in C1_FALLO:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "reembolsado"}):
+            sb_marcar_recarga(usuario, ref, {"producto": f"{RBX_PREFIJO}{fila['producto']} (REEMBOLSADO)", "monto": 0, "pedido_id": pedido})
+            motivo = _neutro(c1_motivo(orden))
+            extra = f"\n{motivo}" if motivo else ""
+            if fila.get("cobrado"):
+                try:
+                    sb_recargar_saldo(usuario, monto)
+                    enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n\n{linea}\n"
+                                    f"Se te devolvieron ${monto:.2f}\nTu saldo: ${_saldo_de(usuario)}")
+                except Exception as e:
+                    print(f"[RBX WATCH] FALLO el reembolso de {usuario} ${monto} pedido {pedido}: {e}", flush=True)
+                    _avisar_admin(f"Revisar: no se pudo devolver ${monto:.2f} a {usuario} (pedido {RBX_NOMBRE} #{pedido}).")
+            else:
+                enviar(chat_id, f"Tu recarga #{ref_cliente(pedido)} no se pudo completar.{extra}\n{linea}\nNo se cobro saldo.")
+        return "reembolsado"
+
+    vencido = (ahora_utc() - _creado_dt(fila)).total_seconds() > TCG_MAX_HORAS * 3600
+    if vencido:
+        if sb_pend_cambiar(fid, "revisando", {"estado": "revision_manual"}):
+            _avisar_admin(
+                f"Revision manual {RBX_NOMBRE}: pedido #{pedido} (nota {idem}) lleva mas de {TCG_MAX_HORAS}h sin terminar.\n"
+                f"Usuario: {usuario} | {linea}\n"
+                f"Monto: ${monto:.2f} ({'cobrado' if fila.get('cobrado') else 'no cobrado'}). El cobro se mantiene.")
+        return "revision_manual"
+    sb_pend_cambiar(fid, "revisando", {"estado": "pendiente", "intentos": int(fila.get("intentos") or 0) + 1})
+    return None
+
+
+
+# =====================================================================
 # ===== TCG RG = proveedor RechargeGames (Free Fire LATAM, recarga directa) =====
 # Docs: https://api.rechargegame.games/docs  (notas en rechargegames_api.md)
 # Auth: header X-API-Key: gv_live_...  Base sin barra final (un POST a /v1/orders/ redirige 307 y se rompe).
@@ -3610,6 +4218,8 @@ def _saldo_de(usuario):
 
 def vigilar_fila(fila):
     """Revisa un pendiente. Devuelve el estado final aplicado o None si sigue pendiente."""
+    if es_fila_rbx(fila):
+        return vigilar_fila_rbx(fila)
     if es_fila_bs(fila):
         return vigilar_fila_bs(fila)
     if es_fila_c1(fila):
@@ -3689,7 +4299,7 @@ def check_pendientes():
 
 @app.route("/")
 def index():
-    return "Bot activo v14", 200
+    return "Bot activo v15", 200
 
 iniciar_vigilante()
 
